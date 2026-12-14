@@ -49,8 +49,9 @@ struct PhasePill: View {
     var body: some View {
         HStack(spacing: 3) {
             Circle().fill(phase.tint).frame(width: 6, height: 6)
-            Text(phase.label).font(.caption2.weight(.medium))
+            Text(phase.label).font(.caption2.weight(.medium)).lineLimit(1)
         }
+        .fixedSize()
         .foregroundStyle(phase.tint)
         .pillBackground(phase.tint, opacity: 0.12, hPad: 6, vPad: 2)
     }
@@ -109,6 +110,7 @@ struct PocRow: Identifiable {
 struct PocProjectList: View {
     @ObservedObject var store: CatalogStore
     @Binding var selID: String?        // selected POC id
+    @Binding var showBoard: Bool       // List ↔ Board (the board takes the whole window, so it lives in the shell)
 
     @State private var query = ""
     @State private var statusSel: PocStatusSel = .open       // default: open POCs only
@@ -255,6 +257,8 @@ struct PocProjectList: View {
                     } else if sorted.isEmpty {
                         ContentUnavailableView("No POCs match", systemImage: "line.3.horizontal.decrease.circle",
                             description: Text("Adjust the filters or range to see more."))
+                    } else if showBoard {
+                        PocBoard(rows: sorted, selID: $selID)
                     } else {
                         list
                     }
@@ -263,6 +267,14 @@ struct PocProjectList: View {
         }
         .onAppear { if !seeded { expanded = allGroupKeys; seeded = true } }
         .onChange(of: grouping) { _, _ in expanded = allGroupKeys }
+        .sheet(isPresented: boardDetailShown) {
+            VStack(spacing: 0) {
+                HStack { Spacer(); Button("Done") { selID = nil }.keyboardShortcut(.cancelAction) }.padding(10)
+                Divider()
+                PocDetail(store: store, pocID: selID)
+            }
+            .frame(minWidth: 620, minHeight: 560)
+        }
         .sheet(isPresented: $showNewPoc) {
             NewPocSheet(store: store, presetProjID: scopeKind == "project" ? scopeID : nil) { newID in
                 selID = newID
@@ -270,8 +282,33 @@ struct PocProjectList: View {
         }
     }
 
+    /// On the board there is no detail pane, so a selected card opens its POC in a sheet.
+    private var boardDetailShown: Binding<Bool> {
+        Binding(get: { showBoard && selID != nil }, set: { if !$0 { selID = nil } })
+    }
+
     private var allGroupKeys: Set<String> {
         grouping == .date ? DateGrouping.allKeys(dateTree) : Set(groups.map(\.key))
+    }
+
+    // MARK: Saved views
+
+    private func captureView() -> [String: String] {
+        ["status": statusSel.label, "health": healthFilter?.rawValue ?? "", "query": query,
+         "scopeKind": scopeKind, "scopeID": scopeID, "range": range.rawValue,
+         "sort": sort.rawValue, "grouping": grouping.rawValue, "board": showBoard ? "1" : "0"]
+    }
+
+    private func applyView(_ v: [String: String]) {
+        statusSel = PocStatusSel.allCases.first { $0.label == v["status"] } ?? .open
+        healthFilter = v["health"].flatMap(PocState.init(rawValue:))
+        query = v["query"] ?? ""
+        scopeKind = v["scopeKind"] ?? ""
+        scopeID = v["scopeID"] ?? ""
+        range = v["range"].flatMap(DateRange.init(rawValue:)) ?? .all
+        sort = v["sort"].flatMap(PocSort.init(rawValue:)) ?? .priority
+        grouping = v["grouping"].flatMap(PocGroup.init(rawValue:)) ?? .account
+        showBoard = v["board"] == "1"
     }
 
     // MARK: Stats strip
@@ -328,6 +365,12 @@ struct PocProjectList: View {
                         .pickerStyle(.inline).labelsHidden()
                 }
                 RangePicker(range: $range, compact: true)
+                SavedViewsMenu(surface: .pocs, capture: captureView, apply: applyView)
+                Picker("View", selection: $showBoard) {
+                    Image(systemName: "list.bullet").tag(false).help("List")
+                    Image(systemName: "rectangle.split.3x1").tag(true).help("Board")
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
                 Spacer(minLength: 0)
                 if grouping != .none {
                     Button {

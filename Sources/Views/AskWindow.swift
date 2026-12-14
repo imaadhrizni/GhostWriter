@@ -274,7 +274,7 @@ private struct AskView: View {
         }
 
         let settings = AppSettings.shared
-        let localFirst = settings.localOnlyMode || settings.preferOnDeviceAI
+        let localFirst = TextFlow.order(appleFirstAllowed: true, hasGroqKey: KeychainService.groqAPIKey() != nil).first == .apple
         // Agentic planning uses a cloud fast-model hop, so only when going cloud.
         let agentic = settings.agenticAsk && !localFirst
         let tp = TextPolisher()
@@ -331,28 +331,31 @@ private struct AskView: View {
             ? question
             : "Conversation so far:\n\(history)\n\nAnswer this follow-up: \(question)"
 
-        // Cloud first (unless Local-only / prefer-on-device), Apple fallback.
-        if !localFirst {
-            do {
-                let text = agentic || !catalog.isEmpty
+        // Engine order from `TextFlow` (Groq then Apple by default; Apple first in Local-only /
+        // "Apple Intelligence, then Groq").
+        let catalogBlock = catalog.isEmpty ? "" : "\(catalog)\n\n"
+        let useKnowledge = agentic || !catalog.isEmpty
+        if let result = try? await TextFlow.run(
+            appleFirstAllowed: true, hasGroqKey: KeychainService.groqAPIKey() != nil,
+            groq: { () async throws -> Answer in
+                let text = useKnowledge
                     ? try await tp.answerAcrossKnowledge(question: framed, excerpts: retrieved.text, catalog: catalog, onDelta: onDelta)
                     : try await tp.answerAcrossMeetings(question: framed, excerpts: retrieved.text, onDelta: onDelta)
                 return Answer(text: text, citations: retrieved.citations, engine: "Groq")
-            } catch {
-                // fall through to on-device
-            }
-        }
-        let catalogBlock = catalog.isEmpty ? "" : "\(catalog)\n\n"
-        if let local = await AppleIntelligence.generate(
-            instructions: """
-            You answer questions using ONLY the provided context — a "=== Knowledge Base … ===" snapshot of \
-            accounts, opportunities, POC health and people, plus meeting excerpts grouped under "[n] === Meeting … ===" headers. \
-            Cite the account/POC for snapshot facts, and for an excerpt fact append the meeting's bracket number, e.g. "[2]". \
-            Use only the numbers shown — never invent one. Be concise. \
-            If the context doesn't contain the answer, say so — never guess.
-            """,
-            prompt: "\(catalogBlock)Meeting excerpts:\n\(retrieved.text)\n\n\(framed)") {
-            return Answer(text: local, citations: retrieved.citations, engine: "Apple Intelligence")
+            },
+            apple: { () async -> Answer? in
+                guard let local = await AppleIntelligence.generate(
+                    instructions: """
+                    You answer questions using ONLY the provided context — a "=== Knowledge Base … ===" snapshot of \
+                    accounts, opportunities, POC health and people, plus meeting excerpts grouped under "[n] === Meeting … ===" headers. \
+                    Cite the account/POC for snapshot facts, and for an excerpt fact append the meeting's bracket number, e.g. "[2]". \
+                    Use only the numbers shown — never invent one. Be concise. \
+                    If the context doesn't contain the answer, say so — never guess.
+                    """,
+                    prompt: "\(catalogBlock)Meeting excerpts:\n\(retrieved.text)\n\n\(framed)") else { return nil }
+                return Answer(text: local, citations: retrieved.citations, engine: "Apple Intelligence")
+            }) {
+            return result.value
         }
         return Answer(text: "Couldn't reach an AI model to answer. Check your Groq key, or enable Apple Intelligence for on-device answers.", citations: [], engine: nil)
     }

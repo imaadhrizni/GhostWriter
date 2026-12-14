@@ -38,6 +38,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     case essentials  = "Essentials"
     case general     = "General"
     case ai          = "AI & Models"
+    case transcription = "Transcription"
     case dictation   = "Dictation"
     case styles      = "Writing Styles"
     case quickNotes  = "Quick Notes"
@@ -59,7 +60,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     /// Sidebar layout: related panes grouped under headers, the way
     /// System Settings clusters its domains.
     static let sidebarGroups: [(title: String?, sections: [SettingsSection])] = [
-        (nil,                  [.essentials, .general, .ai]),
+        (nil,                  [.essentials, .general, .ai, .transcription]),
         ("Capture",            [.dictation, .styles, .quickNotes]),
         ("Meetings",           [.meeting, .notes, .meetingTemplates, .draftTemplates]),
         // Digest + hooks are both scheduled/outbound automation, not meeting capture.
@@ -75,6 +76,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .essentials:  return "sparkles"
         case .general:     return "gearshape.fill"
         case .ai:          return "cpu.fill"
+        case .transcription: return "waveform"
         case .dictation:   return "mic.fill"
         case .styles:      return "textformat"
         case .quickNotes:  return "square.and.pencil"
@@ -98,6 +100,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
         case .essentials:  return .accentColor
         case .general:     return .gray
         case .ai:          return .mint
+        case .transcription: return .orange
         case .dictation:   return .blue
         case .styles:      return .cyan
         case .quickNotes:  return .yellow
@@ -145,7 +148,7 @@ fileprivate enum SettingsSearchIndex {
     // "reset" / "default" / "restore" query should surface those panes rather
     // than returning nothing. Sections listed here get a synthetic action row.
     static let resettableSections: [SettingsSection] =
-        [.general, .ai, .dictation, .quickNotes, .meeting, .notes, .digest, .shortcuts]
+        [.general, .ai, .transcription, .dictation, .quickNotes, .meeting, .notes, .digest, .shortcuts]
 
     static let all: [SettingsSearchEntry] = [
         // Essentials
@@ -163,13 +166,24 @@ fileprivate enum SettingsSearchIndex {
         .init(label: "Menu-bar icon", section: .general, keywords: ["status item", "tray", "default", "reset"]),
         // AI & Models
         .init(label: "Groq API key", section: .ai, keywords: ["token", "account", "authentication", "credential", "change", "clear", "remove"]),
-        .init(label: "Transcription model", section: .ai, keywords: ["whisper", "speech to text", "stt", "default", "reset"]),
+        .init(label: "Transcription model", section: .transcription, keywords: ["whisper", "speech to text", "stt", "default", "reset"]),
         .init(label: "Polishing model", section: .ai, keywords: ["llama", "qwen", "summaries", "llm", "chat", "default", "reset"]),
         .init(label: "Lightweight-tasks model", section: .ai, keywords: ["fast", "cheap", "background", "live brief", "default", "reset"]),
-        .init(label: "Transcription language", section: .ai, keywords: ["iso", "locale", "tamil", "sinhala", "german", "spanish", "auto-detect", "auto detect", "picker", "default", "reset"]),
+        .init(label: "Transcription language", section: .transcription, keywords: ["iso", "locale", "tamil", "sinhala", "german", "spanish", "auto-detect", "auto detect", "picker", "default", "reset"]),
         .init(label: "API endpoint (advanced)", section: .ai, keywords: ["base url", "endpoint", "proxy", "gateway", "self-hosted", "openai-compatible", "groq", "provider"]),
-        .init(label: "Offline fallback", section: .ai, keywords: ["on-device", "apple", "no network", "private"]),
-        .init(label: "Prefer on-device AI", section: .ai, keywords: ["apple intelligence", "private", "local llm"]),
+        .init(label: "Offline fallback", section: .transcription, keywords: ["on-device", "apple", "no network", "private"]),
+        .init(label: "Text engine — Groq or Apple Intelligence", section: .ai, keywords: ["prefer on-device ai", "apple intelligence", "private", "local llm", "fallback", "summaries", "drafts"]),
+        .init(label: "Custom vocabulary & replacements", section: .transcription, keywords: ["glossary", "names", "jargon", "accuracy", "wrong => right"]),
+        .init(label: "Max audio import size", section: .transcription, keywords: ["import", "audio file", "transcribe file", "mb"]),
+        .init(label: "Meeting segment length (Groq)", section: .transcription, keywords: ["long segments", "requests per day", "auto", "standard", "limit"]),
+        .init(label: "Use Groq's other Whisper models first", section: .transcription, keywords: ["model switching", "rotate", "limit", "whisper-large-v3-turbo"]),
+        // Transcription
+        .init(label: "Transcription engine order", section: .transcription, keywords: ["groq", "whisperkit", "apple", "fallback", "first", "priority", "which engine", "reorder", "local", "cloud"]),
+        .init(label: "On-device Whisper (WhisperKit)", section: .transcription, keywords: ["whisper", "local", "model", "download", "large v3", "turbo", "core ml", "offline", "test speed", "delete model", "memory"]),
+        .init(label: "Filter uncertain speech", section: .transcription, keywords: ["whisperkit", "confidence", "no speech", "gaps", "hallucination", "invented", "threshold", "tamil", "mixed language"]),
+        .init(label: "Always write English", section: .transcription, keywords: ["translate", "english", "whisperkit", "mixed language", "tamil", "korean", "hindi"]),
+        .init(label: "Switch to this Mac before Groq's limits run out", section: .transcription, keywords: ["quota", "rate limit", "100 requests", "december", "on-device", "free tier", "daily"]),
+        .init(label: "Record which engine transcribed each part", section: .transcription, keywords: ["provenance", "transcription sources", "marker", "front-matter", "groq or on-device"]),
         // Dictation
         .init(label: "Dictation hotkey", section: .dictation, keywords: ["shortcut", "push to talk", "trigger", "default", "reset"]),
         .init(label: "Activation (hold / tap-to-lock / toggle)", section: .dictation, keywords: ["hands-free", "hands free", "toggle", "tap to lock", "latch", "hold", "long dictation", "push to talk", "ptt"]),
@@ -342,6 +356,7 @@ struct SettingsView: View {
                     case .essentials:  EssentialsPane(navigate: { selection = $0 })
                     case .general:     GeneralPane()
                     case .ai:          AIPane()
+                    case .transcription: TranscriptionPane()
                     case .dictation:   DictationPane()
                     case .styles:      WritingStylesPane()
                     case .quickNotes:  QuickNotesPane()

@@ -51,6 +51,18 @@ struct OpenQuestionsList: View {
     /// Open (not-yet-answered) questions among the currently filtered set.
     private var openCount: Int { filtered.filter { !$0.done }.count }
 
+    /// Answered questions in scope (search, account and range apply; the Answered toggle doesn't).
+    private var answeredCount: Int {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        return items.filter { item in
+            item.done
+            && (q.isEmpty || item.question.lowercased().contains(q) || item.title.lowercased().contains(q))
+            && (fKind != "org" || item.orgIDs.contains(fID))
+            && (fKind != "project" || item.projIDs.contains(fID))
+            && fRange.includes(item.date)
+        }.count
+    }
+
     /// The filtered questions collapsed into one entry per note (newest-first).
     private var noteGroups: [NoteGroup] {
         var order: [URL] = []
@@ -98,6 +110,7 @@ struct OpenQuestionsList: View {
                 }
             }
         }
+        .frame(maxHeight: .infinity, alignment: .top)
         .task { await scan() }
     }
 
@@ -146,13 +159,25 @@ struct OpenQuestionsList: View {
     }
 
     private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SummaryStrip(tiles: [
+                SummaryTile(id: "open", label: "Open", value: openCount, tint: .accentColor,
+                            systemImage: "questionmark.circle.fill", isSelected: !showAnswered,
+                            action: { showAnswered = false }),
+                SummaryTile(id: "answered", label: "Answered", value: answeredCount, tint: .green,
+                            systemImage: "checkmark.circle.fill", isSelected: showAnswered,
+                            action: { showAnswered = true }),
+                SummaryTile(id: "notes", label: "Notes", value: Set(filtered.map(\.url)).count, tint: .secondary),
+            ])
+            controls
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    private var controls: some View {
         HStack(spacing: 8) {
-            Text("\(openCount) open").font(.headline)
             Spacer()
             EntitySearchBar(text: $query, placeholder: "Search questions").frame(width: 160)
-            Toggle("Answered", isOn: $showAnswered)
-                .toggleStyle(.button).font(.caption)
-                .help("Show questions already marked answered")
             RangePicker(range: $fRange, compact: true)
             OrgProjectTreePicker(store: store, kind: $fKind, id: $fID, allLabel: "All accounts")
             if !filtered.isEmpty {
@@ -162,9 +187,7 @@ struct OpenQuestionsList: View {
             Button { Task { await scan() } } label: { Image(systemName: "arrow.clockwise") }
                 .help("Rescan notes")
         }
-        .padding(8)
     }
-
 
     private func scan() async {
         loading = true

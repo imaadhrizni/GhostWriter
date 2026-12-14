@@ -7,42 +7,46 @@ struct AIPane: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var hasAPIKey = KeychainService.groqAPIKey() != nil
 
-    private static let transcriptionModels = [
-        "whisper-large-v3",
-        "whisper-large-v3-turbo",
-        "distil-whisper-large-v3-en",
-    ]
     private static let polishingModels = [
         "openai/gpt-oss-120b",                          // reasoning model — default; answer arrives via the reasoning field
         "openai/gpt-oss-20b",
     ]
 
-    /// Common Whisper-supported languages for the picker. Empty code = auto-detect
-    /// (no `language` param sent, so Whisper identifies it per recording).
-    private static let transcriptionLanguages: [(code: String, name: String)] = [
-        ("",   "Auto-detect"),
-        ("en", "English"),   ("es", "Spanish"),    ("fr", "French"),
-        ("de", "German"),    ("it", "Italian"),    ("pt", "Portuguese"),
-        ("nl", "Dutch"),     ("ru", "Russian"),    ("zh", "Chinese"),
-        ("ja", "Japanese"),  ("ko", "Korean"),     ("hi", "Hindi"),
-        ("ar", "Arabic"),    ("ta", "Tamil"),      ("si", "Sinhala"),
-        ("bn", "Bengali"),   ("tr", "Turkish"),    ("pl", "Polish"),
-        ("uk", "Ukrainian"), ("id", "Indonesian"), ("vi", "Vietnamese"),
-    ]
+    /// How text tasks (summary, title, briefs, drafts) are ordered across engines — the text
+    /// counterpart of the transcription engine order, over the same two stored switches.
+    private enum TextEngine { case groqFirst, appleFirst, groqOnly }
 
-    /// The language options, ensuring the currently-stored code is always present
-    /// (an unrecognized custom ISO code shows as "<code> (custom)").
-    private static func transcriptionLanguageOptions(including current: String)
-        -> [(code: String, name: String)] {
-        var opts = transcriptionLanguages
-        if !current.isEmpty && !opts.contains(where: { $0.code == current }) {
-            opts.append((current, "\(current) (custom)"))
+    private var textEngine: Binding<TextEngine> {
+        Binding {
+            if settings.preferOnDeviceAI { return .appleFirst }
+            return settings.onDeviceAIFallback ? .groqFirst : .groqOnly
+        } set: { mode in
+            settings.preferOnDeviceAI = mode == .appleFirst
+            settings.onDeviceAIFallback = mode != .groqOnly
         }
-        return opts
+    }
+
+    private var textEngineHint: String {
+        switch textEngine.wrappedValue {
+        case .groqFirst:
+            return "Groq writes summaries, titles, briefs, chapters and follow-ups, and polishes dictation. If it fails or hits a limit, Apple Intelligence takes over on this Mac, and the result says so. Long meetings are condensed in chunks first because the on-device window is small; the same goes for dictation polish, chapters, the live brief, agenda coverage, objections and POC criteria. Ask answers on-device too when Groq can't."
+        case .appleFirst:
+            return "Apple Intelligence writes note summaries, digests and follow-ups — private and free — and Groq steps in if it isn't available. Groq still handles the live brief, auto-tags and Ask."
+        case .groqOnly:
+            return "Everything goes to Groq; if it fails, the task fails. Choose this if you never want Apple's model to write your notes."
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if settings.localOnlyMode {
+                Label("Local-only mode is on — Groq is skipped and text tasks run on Apple Intelligence where they can. Change it in Privacy.",
+                      systemImage: "lock.shield.fill")
+                    .font(.callout).foregroundColor(.secondary)
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.10)))
+            }
+
             SettingsGroup("Groq Account") {
                 HStack {
                     Image(systemName: hasAPIKey ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -68,36 +72,23 @@ struct AIPane: View {
                 }
             }
 
-            SettingsGroup("Models") {
-                ModelField(
-                    title: "Transcription model",
-                    role: .transcription,
-                    presets: Self.transcriptionModels,
-                    defaultValue: AppSettings.Default.transcriptionModel,
-                    value: $settings.transcriptionModel
-                )
-
-                Divider()
-
-                HStack {
-                    Text("Language")
-                    Spacer()
-                    Picker("", selection: $settings.transcriptionLanguage) {
-                        ForEach(Self.transcriptionLanguageOptions(including: settings.transcriptionLanguage), id: \.code) { opt in
-                            Text(opt.name).tag(opt.code)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 200)
-                    DefaultResetButton(isDefault: settings.transcriptionLanguage == AppSettings.Default.transcriptionLanguage) {
-                        settings.transcriptionLanguage = AppSettings.Default.transcriptionLanguage
-                    }
+            SettingsGroup("Text Engine") {
+                Picker("Summaries, titles & drafts", selection: textEngine) {
+                    Text("Groq, then Apple Intelligence").tag(TextEngine.groqFirst)
+                    Text("Apple Intelligence, then Groq").tag(TextEngine.appleFirst)
+                    Text("Groq only").tag(TextEngine.groqOnly)
                 }
-                Text("Spoken-language hint for Whisper — applies to both dictation and meetings. Auto-detect lets Whisper identify the language per recording; pick a specific language for best accuracy if you always speak one.")
+                .disabled(!AppleIntelligence.isAvailable || settings.localOnlyMode)
+                Text(textEngineHint)
                     .font(.caption).foregroundColor(.secondary)
+                if !AppleIntelligence.isAvailable {
+                    Label(AppleIntelligence.unavailableReason ?? "Apple Intelligence is unavailable on this Mac.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundColor(.orange)
+                }
+            }
 
-                Divider()
-
+            SettingsGroup("Models") {
                 ModelField(
                     title: "Polishing model",
                     role: .summary,
@@ -130,26 +121,6 @@ struct AIPane: View {
                 Text("Groq limits each model separately. When the chosen model is rate-limited, over its daily quota, or erroring, GhostWriter sends the work to the next suitable model instead of failing — but only if that is meaningfully sooner than waiting (GPT-OSS 120B ↔ 20B). Background tasks such as chapters and objections can also overflow to Qwen if your account has it; summaries, Ask answers and drafts never do. Output quality can differ slightly between models; the model used for every call is recorded in the API Call Log. Off = always wait on the model you picked.")
                     .font(.caption).foregroundColor(.secondary)
             }
-
-            SettingsGroup("On-Device & Fallback") {
-                Toggle("Offline fallback (Apple on-device recognition)", isOn: $settings.offlineFallback)
-                Text("If Groq can't be reached, transcribe on-device instead of failing — applies to dictation, quick notes, and meetings. Lower accuracy and no AI polishing or summaries (transcription only), but zero network. Triggers on connectivity errors, not on API-key or server errors.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                Divider()
-
-                Toggle("Prefer on-device AI for summaries & drafts", isOn: $settings.preferOnDeviceAI)
-                    .disabled(!AppleIntelligence.isAvailable)
-                Text("Generate note summaries, relationship digests, and follow-up drafts with Apple Intelligence instead of Groq — keeping Groq for transcription. Private and free; falls back to Groq if the on-device model isn't available. Groq still handles the live brief, auto-tags, and Ask.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                if !AppleIntelligence.isAvailable {
-                    Label(AppleIntelligence.unavailableReason ?? "Apple Intelligence is unavailable on this Mac.",
-                          systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundColor(.orange)
-                }
-            }
         }
         .onAppear { hasAPIKey = KeychainService.groqAPIKey() != nil }
     }
@@ -178,6 +149,9 @@ struct GeneralPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SettingsGroup("Notes") {
+                Toggle("Group notes by week in the Catalog", isOn: $settings.notesGroupByWeek)
+                Text("The Catalog's Notes list groups by Year › Month › Week › Day. Off drops the Week level (Year › Month › Day). The list's Expand menu can also switch it.")
+                    .font(.caption).foregroundColor(.secondary)
                 Toggle("Open notes in external editor", isOn: $settings.openNotesExternally)
                 Text("Open note files in your default Markdown app (e.g. VS Code, Obsidian, Typora) instead of the in-app viewer — everywhere notes open: the menu, recent list, Catalog, and Ask. Set your preferred app in Finder → a .md file → Get Info → Open with → Change All. Off uses the built-in viewer.")
                     .font(.caption)
@@ -185,10 +159,43 @@ struct GeneralPane: View {
             }
 
             SettingsGroup("Microphone") {
+                Toggle("Mute shortcut", isOn: $settings.micMuteEnabled)
+                    .onChange(of: settings.micMuteEnabled) { _, _ in
+                        MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.micMuteSettingChanged() }
+                    }
+                Text("Adds ⌃⌥U (change it under Capture → Shortcuts) and a menu item that mutes the Mac's microphone for every app on a call — Zoom, Meet, Teams — not just GhostWriter, so your side isn't transcribed while muted either. The menu-bar icon turns into a red slashed mic while muted. Dictation while muted tells you why nothing was typed. Off leaves the key free.")
+                    .font(.caption).foregroundColor(.secondary)
+                if settings.micMuteEnabled {
+                    Toggle("Show a separate microphone icon in the menu bar", isOn: $settings.micMuteSeparateIcon)
+                        .onChange(of: settings.micMuteSeparateIcon) { _, _ in
+                            MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.refreshStatusIcon() }
+                        }
+                    Text("A second icon next to GhostWriter's: a red slashed mic while muted, a green mic while live — click it to toggle. GhostWriter's own icon then keeps showing the app's state (waveform, or headphones during a meeting). Off puts the mute state in GhostWriter's single icon.")
+                        .font(.caption).foregroundColor(.secondary)
+                    Toggle("Keep the microphone muted by default", isOn: $settings.micMuteOnStart)
+                    Text("Mutes the Mac's microphone when GhostWriter starts and mutes it again when GhostWriter quits, so it is only live when you unmute it yourself (⌃⌥U) for a call. Off leaves the mic as you left it.")
+                        .font(.caption).foregroundColor(.secondary)
+                    if settings.micMuteOnStart {
+                        Toggle("Mute again when a meeting ends", isOn: $settings.micMuteAfterMeeting)
+                    }
+                    if !settings.micMuteOnStart {
+                        Toggle("Unmute when GhostWriter quits", isOn: $settings.micMuteRestoreOnQuit)
+                    }
+                }
+                Divider()
                 Toggle("Prefer built-in microphone", isOn: $settings.preferBuiltInMic)
                 Text("Off: capture from the system default input (e.g. your headset mic). On: always use the Mac's built-in mic — keeps Bluetooth headphones (AirPods) in high-quality audio, since using their mic forces the low-quality call profile and shifts volume. Applies to dictation and meetings.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+            }
+
+            SettingsGroup("Speaker") {
+                Toggle("Show a speaker icon in the menu bar", isOn: $settings.speakerIconEnabled)
+                    .onChange(of: settings.speakerIconEnabled) { _, _ in
+                        MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.setUpSpeakerStatus() }
+                    }
+                Text("Shows the Mac's output at a glance: the speaker's waves follow the volume, and it turns into a red slashed speaker when muted. The tooltip names the active output (e.g. your AirPods); click the icon to mute or unmute. It follows the volume keys and device switches.")
+                    .font(.caption).foregroundColor(.secondary)
             }
 
             SettingsGroup("Display") {
@@ -211,6 +218,31 @@ struct GeneralPane: View {
                     }
                 }
                 Text("What the Network section (Catalog → Explore) shows when it opens — you can still toggle each from its toolbar. Derived links connect people and tags to the organisations whose notes they appear in, so accounts that share a contact are linked even with notes hidden. With animation off the layout appears already settled (it is also instant when macOS Reduce Motion is on).")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+
+            SettingsGroup("Saved Views") {
+                HStack {
+                    Text(settings.catalogSavedViews.isEmpty ? "None saved" : "Saved on Action Items, POC Tracker and Recordings")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("Clear All", role: .destructive) { settings.catalogSavedViews = AppSettings.Default.catalogSavedViews }
+                        .disabled(settings.catalogSavedViews.isEmpty)
+                }
+                Text("Save a list's filters, grouping and sort from the bookmark menu on Catalog → Action Items, POC Tracker or Recordings. Individual views are deleted from that menu.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+
+            SettingsGroup("Action Items") {
+                HStack {
+                    Text("My names")
+                    TextField("e.g. Siva", text: $settings.actionMyNames)
+                        .textFieldStyle(.roundedBorder)
+                    DefaultResetButton(isDefault: settings.actionMyNames == AppSettings.Default.actionMyNames) {
+                        settings.actionMyNames = AppSettings.Default.actionMyNames
+                    }
+                }
+                Text("Meeting summaries assign action items to whoever was speaking — \"You\" for your own voice, or a name once you've identified speakers. List the names that mean you (comma-separated) so the **Me** filter in Catalog → Action Items finds your tasks. Your “You” speaker label is always included.")
                     .font(.caption).foregroundColor(.secondary)
             }
 

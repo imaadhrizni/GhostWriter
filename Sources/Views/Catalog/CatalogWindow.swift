@@ -31,47 +31,51 @@ final class CatalogWindowController: NSWindowController {
 
 // MARK: Sections
 
+/// The two lenses on the Catalog graph: a collapsible tree, or the relationship network.
+enum GraphLens: String, CaseIterable, Identifiable {
+    case tree = "Tree", network = "Network"
+    var id: String { rawValue }
+    var icon: String { self == .tree ? "list.bullet.indent" : "network" }
+}
+
 enum CatalogSection: String, CaseIterable, Identifiable {
     // Declared in sidebar order so the enum and `sidebarGroups` can't drift:
     // Overview (where do I stand), then Records (everything captured), then
     // Track (the watch/resolve surfaces), then Explore (the graph lens).
     case dashboard     = "Dashboard"
-    case reports       = "Reports"
     case notes         = "Notes"
     case recordings    = "Recordings"
     case organisations = "Organisations"
     case projects      = "Projects"
     case people        = "People"
     case tags          = "Tags"
+    case actions       = "Action Items"
     case questions     = "Open Questions"
     case poc           = "POC Tracker"
+    case reports       = "Reports"
     case radar         = "Keyword Radar"
-    case map           = "Map"
-    case network       = "Network"
+    case map           = "Graph"      // Tree and Network lenses on one surface (`GraphLens`)
     var id: String { rawValue }
 
-    /// Sidebar layout, grouped for scanning — five tight clusters (≤4 items each)
-    /// so no single group sprawls:
-    /// • **Overview** — the "where do I stand" surfaces (Dashboard, Reports).
-    /// • **Records** — the raw captured artifacts (Notes, Recordings).
-    /// • **Graph** — the CRM entities, in the deal-flow chain (org → project) kept
-    ///   contiguous to match the Map tree, with People and Tags — the cross-cutting
-    ///   per-note entities — last.
-    /// • **Track** — the watch/resolve surfaces, led by the actionable inbox.
-    /// • **Explore** — the graph lenses over everything: Map (the hierarchy as a
-    ///   tree) and Network (the same records as a linked graph).
+    /// Sidebar layout, grouped by what you are doing:
+    /// • **Home** — where do I stand (Dashboard).
+    /// • **Records** — everything captured and the things it is about: notes and recordings,
+    ///   then the CRM chain (organisation → project → people) with tags last.
+    /// • **Work** — what needs acting on: Action Items, Open Questions, POC Tracker.
+    /// • **Insights** — Reports and the Keyword Radar rollup.
+    /// • **Explore** — the graph lenses: Map (tree) and Network (linked graph).
     static let sidebarGroups: [(title: String?, sections: [CatalogSection])] = [
-        ("Overview", [.dashboard, .reports]),
-        ("Records",  [.notes, .recordings]),
-        ("Graph",    [.organisations, .projects, .people, .tags]),
-        ("Track",    [.questions, .poc, .radar]),
-        ("Explore",  [.map, .network]),
+        ("Home",     [.dashboard]),
+        ("Records",  [.notes, .recordings, .organisations, .projects, .people, .tags]),
+        ("Work",     [.actions, .questions, .poc]),
+        ("Insights", [.reports, .radar]),
+        ("Explore",  [.map]),
     ]
 
     var singular: String {
         switch self {
         case .dashboard:     return "Dashboard"
-        case .map, .network: return "Item"
+        case .map:           return "Item"
         case .organisations: return "Organisation"
         case .people:        return "Person"
         case .projects:      return "Project"
@@ -81,6 +85,7 @@ enum CatalogSection: String, CaseIterable, Identifiable {
         case .poc:           return "POC"
         case .radar:         return "Term"
         case .questions:     return "Question"
+        case .actions:       return "Action Item"
         case .reports:       return "Report"
         }
     }
@@ -88,7 +93,6 @@ enum CatalogSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard:     return "square.grid.2x2.fill"
         case .map:           return "point.3.filled.connected.trianglepath.dotted"
-        case .network:       return "network"
         case .organisations: return "building.2"
         case .people:        return "person.2"
         case .projects:      return "folder"
@@ -98,6 +102,7 @@ enum CatalogSection: String, CaseIterable, Identifiable {
         case .poc:           return "flask"
         case .radar:         return "dot.radiowaves.left.and.right"
         case .questions:     return "questionmark.circle"
+        case .actions:       return "checklist"
         case .reports:       return "chart.bar.doc.horizontal"
         }
     }
@@ -105,7 +110,6 @@ enum CatalogSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard:     return .accentColor
         case .map:           return .purple
-        case .network:       return .gray
         case .organisations: return .blue
         case .people:        return .teal
         case .projects:      return .orange
@@ -115,6 +119,7 @@ enum CatalogSection: String, CaseIterable, Identifiable {
         case .poc:           return .cyan
         case .radar:         return .red
         case .questions:     return .mint
+        case .actions:       return Color(red: 0.86, green: 0.60, blue: 0.0)   // amber — the one system hue the sidebar hasn't used
         case .reports:       return .green
         }
     }
@@ -152,6 +157,10 @@ struct CatalogView: View {
     @State private var fRange: DateRange = DateRange.defaultRange
     @State private var scope: NoteSearchScope = .text
     @State private var askNonce = 0
+    @State private var showPalette = false
+    @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var pocBoard = false
+    @State private var graphLens: GraphLens = .tree
     private var anyFilter: Bool { !(fOrg.isEmpty && fProject.isEmpty && fTag.isEmpty && fPerson.isEmpty) || fUnassigned || fMissing }
     private var canAsk: Bool { !AppSettings.shared.localOnlyMode && KeychainService.groqAPIKey() != nil }
 
@@ -179,7 +188,7 @@ struct CatalogView: View {
     private func count(_ s: CatalogSection) -> Int {
         switch s {
         case .dashboard:     return 0
-        case .map, .network: return 0
+        case .map:           return 0
         case .organisations: return store.doc.orgs.count
         case .people:        return store.doc.people.count
         case .projects:      return store.doc.projects.count
@@ -189,20 +198,21 @@ struct CatalogView: View {
         case .poc:           return store.allPocs.count
         case .radar:         return 0
         case .questions:     return 0
+        case .actions:       return 0
         case .reports:       return 0
         }
     }
 
     /// Sections that fill the content column and want no detail pane.
-    private var wideCanvas: Bool { section == .dashboard || section == .questions || section == .reports || section == .recordings }
+    private var wideCanvas: Bool { section == .dashboard || section == .questions || section == .actions || section == .reports || section == .recordings || (section == .poc && pocBoard) }
     /// Master lists that carry a filter/sort toolbar and so want a wider column.
-    private var wideMaster: Bool { section == .poc || section == .radar || section == .map }
+    private var wideMaster: Bool { section == .poc || section == .radar || (section == .map && graphLens == .tree) }
     /// The Network graph needs room to breathe: a wide content column with its
     /// editor still in the detail pane.
-    private var wideGraph: Bool { section == .network }
+    private var wideGraph: Bool { section == .map && graphLens == .network }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             List(selection: $section) {
                 ForEach(CatalogSection.sidebarGroups, id: \.sections.first!.id) { group in
                     Section {
@@ -211,9 +221,8 @@ struct CatalogView: View {
                                 Text(s.rawValue)
                             } icon: {
                                 Image(systemName: s.icon)
-                                    .foregroundStyle(.white)
-                                    .frame(width: 20, height: 20)
-                                    .background(RoundedRectangle(cornerRadius: 5).fill(s.tint))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(s.tint)
                             }
                             .badge(count(s) > 0 ? Text("\(count(s))") : nil)
                             .tag(s)
@@ -224,6 +233,7 @@ struct CatalogView: View {
                 }
             }
             .navigationSplitViewColumnWidth(min: 178, ideal: 200, max: 230)
+            .safeAreaInset(edge: .top) { searchPill }
             .safeAreaInset(edge: .bottom) { importFooter }
         } content: {
             contentColumn
@@ -240,26 +250,27 @@ struct CatalogView: View {
                 // Self-contained full-width sections — collapse the detail column
                 // away so there's no blank pane on the right.
                 Color.clear.frame(width: 0).navigationSplitViewColumnWidth(0)
-            } else if section == .map || section == .network {
-                if let sec = mapSection, let id = mapID {
-                    EntityEditorView(store: store, section: sec, id: id) { mapID = nil }
-                        .id(id)
-                        .frame(minWidth: 340)
-                } else if section == .network {
-                    ContentUnavailableView("Catalog network", systemImage: "network",
-                                           description: Text("Click any node to open it here. Double-click to focus on it, or shift-click a second node to trace how they connect."))
-                } else {
-                    ContentUnavailableView("Catalog map", systemImage: "point.3.filled.connected.trianglepath.dotted",
-                                           description: Text("Expand the tree and pick any item to open it here."))
-                }
-            } else if section == .poc {
-                PocDetail(store: store, pocID: selID)
-                    .frame(minWidth: 360)
-            } else if section == .radar {
-                RadarTermDetail(store: store, model: radarModel, term: selID)
             } else {
-                EntityDetail(store: store, section: section, selID: $selID)
+                InspectorContainer(kind: section.singular) { detailBody }
             }
+        }
+        .toolbar {
+            ToolbarItemGroup {
+                Button { showPalette = true } label: { Label("Search", systemImage: "magnifyingglass") }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .help("Search the Catalog or jump anywhere (⌘K)")
+                Button { showQuickAdd = true } label: { Label("Quick add", systemImage: "plus") }
+                    .help("Quick add an organisation, project, people and tags")
+                if !wideCanvas {
+                    Button { columns = columns == .all ? .doubleColumn : .all } label: {
+                        Label("Inspector", systemImage: "sidebar.trailing")
+                    }
+                    .help("Show or hide the inspector")
+                }
+            }
+        }
+        .sheet(isPresented: $showPalette) {
+            CatalogCommandPalette(store: store, onChoose: handle)
         }
         .onChange(of: section) { _, _ in selID = nil; mapSection = nil; mapID = nil }
         .onReceive(NotificationCenter.default.publisher(for: .selectCatalogNote)) { note in
@@ -296,19 +307,89 @@ struct CatalogView: View {
         }
     }
 
+    /// The inspector's content for the current section (non-wide sections only).
+    @ViewBuilder private var detailBody: some View {
+        if section == .map {
+            if let sec = mapSection, let id = mapID {
+                EntityEditorView(store: store, section: sec, id: id) { mapID = nil }
+                    .id(id)
+                    .frame(minWidth: 340)
+            } else if graphLens == .network {
+                ContentUnavailableView("Catalog network", systemImage: "network",
+                                       description: Text("Click any node to open it here. Double-click to focus on it, or shift-click a second node to trace how they connect."))
+            } else {
+                ContentUnavailableView("Catalog map", systemImage: "point.3.filled.connected.trianglepath.dotted",
+                                       description: Text("Expand the tree and pick any item to open it here."))
+            }
+        } else if section == .poc {
+            PocDetail(store: store, pocID: selID)
+                .frame(minWidth: 360)
+        } else if section == .radar {
+            RadarTermDetail(store: store, model: radarModel, term: selID)
+        } else {
+            EntityDetail(store: store, section: section, selID: $selID)
+        }
+    }
+
+    /// The ⌘K entry at the top of the sidebar.
+    private var searchPill: some View {
+        Button { showPalette = true } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Text("Search").foregroundStyle(.secondary)
+                Spacer()
+                Text("⌘K").font(.caption2).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: CatalogTheme.Radius.control).fill(Color.primary.opacity(0.06)))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
+    }
+
+    /// Navigate to whatever the command palette picked.
+    private func handle(_ target: PaletteTarget) {
+        switch target {
+        case .section(let s):
+            section = s
+        case .entity(let s, let id):
+            section = s
+            // `section`'s onChange clears the selection, so set it on the next tick.
+            DispatchQueue.main.async { selID = id }
+        case .note(let id):
+            NotificationCenter.default.post(name: .selectCatalogNote, object: id)
+        case .quickAdd:
+            showQuickAdd = true
+        }
+    }
+
     @ViewBuilder private var contentColumn: some View {
         if section == .dashboard {
             DashboardView(store: store) { section = $0 }
         } else if section == .radar {
             RadarTermList(store: store, model: radarModel, selID: $selID)
         } else if section == .map {
-            MapTree(store: store) { sec, id in mapSection = sec; mapID = id }
-        } else if section == .network {
-            CatalogNetworkView(store: store,
-                               onSelect: { sec, id in mapSection = sec; mapID = id },
-                               onOpenNote: { id in if let n = store.note(id: id) { openNote(n) } })
+            VStack(spacing: 0) {
+                Picker("Lens", selection: $graphLens) {
+                    ForEach(GraphLens.allCases) { Label($0.rawValue, systemImage: $0.icon).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .padding(.vertical, CatalogTheme.Space.s)
+                .accessibilityLabel("Graph lens")
+                Divider()
+                if graphLens == .tree {
+                    MapTree(store: store) { sec, id in mapSection = sec; mapID = id }
+                } else {
+                    CatalogNetworkView(store: store,
+                                       onSelect: { sec, id in mapSection = sec; mapID = id },
+                                       onOpenNote: { id in if let n = store.note(id: id) { openNote(n) } })
+                }
+            }
+            .animation(.easeInOut(duration: 0.15), value: graphLens)
         } else if section == .poc {
-            PocProjectList(store: store, selID: $selID)
+            PocProjectList(store: store, selID: $selID, showBoard: $pocBoard)
+        } else if section == .actions {
+            ActionItemsList(store: store)
         } else if section == .questions {
             OpenQuestionsList(store: store)
         } else if section == .reports {

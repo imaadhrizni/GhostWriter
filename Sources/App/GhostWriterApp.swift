@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import Combine
 
 // MARK: - App Delegate
 
@@ -54,13 +55,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var meetingLastVoiceTime: Date?
     var meetingSegmentStart: Date?
     var meetingSilenceDebounce: TimeInterval { settings.silenceDebounce }
-    var meetingMaxSegmentSeconds: TimeInterval { settings.maxSegmentSeconds }
+    var meetingMaxSegmentSeconds: TimeInterval { GroqSegmentPolicy.shared.maxSeconds() }
 
     // Meeting mode state — microphone (self), accessed on micMeetingQueue
     let micMeetingQueue = DispatchQueue(label: "com.ghostwriter.meeting.mic", qos: .userInteractive)
     var micMeetingSpeechBuffer = Data()
     var micMeetingLastVoiceTime: Date?
     var micMeetingSegmentStart: Date?
+    /// Holds short segments back to merge with the next (fewer Whisper requests) — one per channel.
+    var micSegmentPacker = SegmentPacker()
+    /// Which engine transcribed each segment of the running meeting — the note's provenance.
+    let engineTimeline = EngineTimelineRecorder()
+    var systemSegmentPacker = SegmentPacker()
     let micCapture = AudioCapture()
 
     // Echo suppression (half-duplex): when using the built-in speaker instead of
@@ -149,6 +155,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var liveBriefMenuItem: NSMenuItem?
     var liveBriefEndMenuItem: NSMenuItem?
     var statsMenuItem: NSMenuItem?
+    var muteMicMenuItem: NSMenuItem?
+    /// Info row: the engine that last transcribed (Groq Whisper / on-device and why).
+    var engineMenuItem: NSMenuItem?
+    /// The second menu-bar icon — the microphone's state, click to mute/unmute.
+    var micStatusItem: NSStatusItem?
+    /// The third menu-bar icon — the speaker: output volume / mute, click to mute.
+    var speakerStatusItem: NSStatusItem?
+    var speakerObserver: AnyCancellable?
+    var micMuteObserver: AnyCancellable?
+    var terminationSignalSources: [DispatchSourceSignal] = []
     var errorMenuItem: NSMenuItem?
 
     // Support logic
@@ -195,7 +211,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meetingDetector.onCallEnded = { [weak self] in
             self?.offerToStopMeeting()
         }
+        meetingDetector.isRecordingMeeting = { [weak self] in self?.appState.isMeetingMode ?? false }
+        meetingDetector.onNewCallWhileRecording = { [weak self] source, service in
+            MainActor.assumeIsolated { self?.handleNewCallWhileRecording(source: source, service: service) }
+        }
         meetingDetector.start()
+        MainActor.assumeIsolated { setUpMicMute(); applyMuteOnLaunch(); setUpSpeakerStatus() }
+        // Fetch the on-device language model now, while online, so the fallback also works offline.
+        if settings.offlineFallback { Task.detached(priority: .utility) { await OfflineTranscriber.prepare() } }
+        installTerminationSignalHandlers()
         startDigestScheduler()
         startBackupScheduler()
 
@@ -368,7 +392,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onSettingsChanged() {
         // Sliders write straight to UserDefaults and the capture callbacks read
         // AppSettings live, so a reset needs no re-wiring — this hook exists for
-        // anything that caches a value at setup time.
+        // anything that caches a value at setup time. The mic-mute switch is one:
+        // a reset turns it off, which must also unmute.
+        MainActor.assumeIsolated { micMuteSettingChanged(); setUpSpeakerStatus() }
     }
 
     @objc func showAPIKeyWindow() {
@@ -379,6 +405,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Don't leave the whole Mac muted after quitting (unless the user opted to).
+        MainActor.assumeIsolated { applyMuteOnQuit() }
         hotkeyManager.stop()
         audioCapture.stop()
         systemAudioCapture.stop()
@@ -468,6 +496,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(statsItem)
         self.statsMenuItem = statsItem
 
+        let engineItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        engineItem.isEnabled = false
+        engineItem.isHidden = true
+        menu.addItem(engineItem)
+        self.engineMenuItem = engineItem
+
         // Error banner — hidden unless something recently failed.
         let errorItem = NSMenuItem(title: "", action: #selector(dismissLastError), keyEquivalent: "")
         errorItem.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
@@ -504,6 +538,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quickNoteItem.target = self
         menu.addItem(quickNoteItem)
         self.quickNoteMenuItem = quickNoteItem
+
+        // System-wide mic mute — a capture-adjacent verb, hidden unless enabled
+        // in Settings → Capture → Shortcuts.
+        let muteItem = NSMenuItem(title: "Mute Microphone", action: #selector(toggleMicMute), keyEquivalent: shortcutLetter(.muteMic))
+        muteItem.keyEquivalentModifierMask = [.control, .option]
+        muteItem.image = NSImage(systemSymbolName: "mic.slash", accessibilityDescription: nil)
+        muteItem.target = self
+        muteItem.isHidden = !settings.micMuteEnabled
+        menu.addItem(muteItem)
+        self.muteMicMenuItem = muteItem
 
         // Transcribe an existing audio file — an ingest verb that *creates* a
         // note, so it belongs with the capture actions, not the browse list.
@@ -699,6 +743,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.toggleQuickNote()
         }
 
+        // ⌃⌥U — mute / unmute the system microphone (when enabled in Settings)
+        hotkeyManager.onMuteMicHotkey = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleMicMute() }
+        }
+
         // ⌃⌥B — drop a timestamped bookmark in the running meeting
         hotkeyManager.onBookmarkHotkey = { [weak self] in
             self?.dropMeetingBookmark()
@@ -880,21 +929,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// wise Groq first, falling back on-device when the network is down. The
     /// result is passed through optional redaction before anyone sees it.
     func transcribeWithFallback(_ audioData: Data, context: String = "") async throws -> String {
-        let text: String
-        if settings.localOnlyMode {
-            text = try await offlineTranscriber.transcribe(audioData: audioData, context: context)
-        } else {
-            do {
-                text = try await groqService.transcribe(audioData: audioData, context: context)
-            } catch {
-                // Fall back on ANY Groq failure — network down, 5xx, rate
-                // limit, bad response — not just connectivity errors.
-                guard settings.offlineFallback else { throw error }
-                Log.api.warning("⚠️ Groq transcription failed (\(error.localizedDescription)) — falling back to on-device recognition")
-                text = try await offlineTranscriber.transcribe(audioData: audioData, context: context)
-            }
+        try await transcribeTracked(audioData, context: context).text
+    }
+
+    /// `transcribeWithFallback` that also says *which* engine produced the text — Groq's
+    /// Whisper or Apple's on-device engine, and why — so meetings can record where the
+    /// transcript changed hands.
+    func transcribeTracked(_ audioData: Data, context: String = "", engine preferred: EngineTier? = nil) async throws
+        -> (text: String, engine: TranscriptionEngine) {
+        let seconds = AudioTranscoder.seconds(ofPCMBytes: audioData.count)
+        let result: (text: String, engine: TranscriptionEngine)
+        do {
+            result = try await TranscriptionFlow.run(preferred: preferred, seconds: seconds, engines: .init(
+                groq: { model in try await self.groqService.transcribe(audioData: audioData, context: context, model: model) },
+                whisperKit: {
+                    let r = try await self.offlineTranscriber.transcribeWhisperKit(audioData: audioData, context: context)
+                    return (r.text, r.model)
+                },
+                apple: { try await self.offlineTranscriber.transcribeApple(audioData: audioData, context: context) }))
+        } catch let failure as TranscriptionFlow.Failure {
+            throw failure.last
         }
-        return Redactor.redact(text)
+        noteEngineUsed(result.engine)
+        return (Redactor.redact(result.text), result.engine)
+    }
+
+    /// Show the engine that last transcribed something (menu line, overlay badge).
+    private func noteEngineUsed(_ engine: TranscriptionEngine) {
+        DispatchQueue.main.async { [appState] in
+            appState.transcriptionEngine = engine
+            appState.transcriptionEngineAt = Date()
+        }
     }
 
     /// ⌃⌥B handler — bookmark the current moment in a running meeting. Writes an
@@ -1127,11 +1192,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Drop any half-captured speech so nothing straddles the pause boundary.
         meetingQueue.async { [weak self] in
+            self?.drainSystemSegments()          // speech already captured goes out; nothing waits across the pause
             self?.meetingSpeechBuffer = Data()
             self?.meetingLastVoiceTime = nil
             self?.meetingSegmentStart = nil
         }
         micMeetingQueue.async { [weak self] in
+            self?.drainMicSegments()
             self?.micMeetingSpeechBuffer = Data()
             self?.micMeetingLastVoiceTime = nil
             self?.micMeetingSegmentStart = nil
@@ -1152,6 +1219,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startRecording() {
         // A quick note owns the mic engine right now — finish/cancel it first.
         guard !quickNoteActive else { return }
+        // A system-muted mic would record silence and type nothing — say why instead.
+        if settings.micMuteEnabled, MainActor.assumeIsolated({ MicMute.shared.isMuted }) {
+            reportError("Your microphone is muted — press ⌃⌥\(ShortcutKeys.label(for: settings.shortcutKeyCode(for: .muteMic))) to unmute, then dictate again.")
+            return
+        }
         guard permissionGuard.hasMicrophonePermission,
               permissionGuard.hasAccessibilityPermission else {
             Log.dictation.warning("⚠️ Missing permissions — cannot record")

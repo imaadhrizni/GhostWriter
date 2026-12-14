@@ -14,8 +14,6 @@ final class GroqService {
     /// Groq API key — read from Keychain (set once at launch, never stored in source).
     private var apiKey: String { KeychainService.groqAPIKey() ?? "" }
 
-    /// OpenAI-compatible API base URL (Groq by default; user-configurable).
-    private var baseURL: String { AppSettings.shared.apiBaseURL }
     private let session = URLSession.shared
 
     /// Groq's Whisper per-request upload ceiling, in bytes. Held just under the
@@ -39,17 +37,18 @@ final class GroqService {
     ///   - context: Recent transcript text used to self-prime decoding, so
     ///     names/jargon stay consistent once they first appear. Optional.
     /// - Returns: Transcribed text
-    func transcribe(audioData: Data, context: String = "", source: String = "Live transcription") async throws -> String {
+    func transcribe(audioData: Data, context: String = "", source: String = "Live transcription",
+                    model: String? = nil) async throws -> String {
         // Convert PCM to WAV for the API.
         let wavData = AudioCapture.createWAV(from: audioData)
         let text = try await postTranscription(
             fileData: wavData, filename: "audio.wav", mimeType: "audio/wav",
             timeout: TimeInterval(AppSettings.shared.transcriptionTimeout), context: context,
-            source: source)
+            source: source, model: model)
         // Bill estimate: 16 kHz, 16-bit, mono PCM → 2 bytes/sample.
-        let seconds = Double(audioData.count) / 2.0 / 16_000.0
+        let seconds = AudioTranscoder.seconds(ofPCMBytes: audioData.count)
         UsageStats.shared.recordTranscription(audioSeconds: seconds)
-        logTranscription(source: source, audioSeconds: seconds)
+        logTranscription(source: source, audioSeconds: seconds, model: model)
         return text
     }
 
@@ -62,16 +61,16 @@ final class GroqService {
     ///   - audioSeconds: duration for the usage/cost estimate (0 if unknown)
     ///   - context: optional priming text
     func transcribe(fileURL: URL, mimeType: String, audioSeconds: Double, context: String = "",
-                    source: String = "Audio import") async throws -> String {
+                    source: String = "Audio import", model: String? = nil) async throws -> String {
         let fileData = try Data(contentsOf: fileURL)
         // Whole files are larger than live chunks — use the dedicated (longer),
         // user-configurable import timeout.
         let text = try await postTranscription(
             fileData: fileData, filename: Self.uploadFilename(for: fileURL), mimeType: mimeType,
             timeout: TimeInterval(AppSettings.shared.importTranscriptionTimeout), context: context,
-            source: source)
+            source: source, model: model)
         if audioSeconds > 0 { UsageStats.shared.recordTranscription(audioSeconds: audioSeconds) }
-        logTranscription(source: source, audioSeconds: audioSeconds)
+        logTranscription(source: source, audioSeconds: audioSeconds, model: model)
         return text
     }
 
@@ -88,8 +87,9 @@ final class GroqService {
 
     /// Record a successful transcription call in the per-call API usage log,
     /// resolving the model the same way `postTranscription` did.
-    private func logTranscription(source: String, audioSeconds: Double) {
-        let model = ModelResolver.shared.resolve(.transcription, configured: AppSettings.shared.transcriptionModel)
+    private func logTranscription(source: String, audioSeconds: Double, model override: String?) {
+        let model = override ?? ModelResolver.shared.resolve(.transcription, configured: AppSettings.shared.transcriptionModel)
+        GroqWhisperRouter.shared.record(model: model, seconds: audioSeconds)
         APIUsageLog.shared.recordTranscription(source: source, model: model, audioSeconds: audioSeconds)
     }
 
@@ -99,20 +99,18 @@ final class GroqService {
     /// only in the file part, timeout, and usage accounting.
     private func postTranscription(fileData: Data, filename: String, mimeType: String,
                                    timeout: TimeInterval, context: String,
-                                   source: String) async throws -> String {
+                                   source: String, model override: String?) async throws -> String {
         guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
 
         // Resolve the configured Whisper model against Groq's live catalog, so a
         // deprecated transcription model degrades to the best available one.
-        let resolvedModel = ModelResolver.shared.resolve(
+        // A caller that routed to a specific model (see `GroqWhisperRouter`) passes it in.
+        let resolvedModel = override ?? ModelResolver.shared.resolve(
             .transcription, configured: AppSettings.shared.transcriptionModel)
 
         let boundary = UUID().uuidString
-        var request = URLRequest(url: URL(string: "\(baseURL)/audio/transcriptions")!)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = timeout
+        var request = GroqRequest.make("audio/transcriptions", key: apiKey, timeout: timeout,
+                                       contentType: "multipart/form-data; boundary=\(boundary)")
 
         var body = Data()
         // Model parameter (user-configurable in Settings; resolved above).
@@ -155,8 +153,16 @@ final class GroqService {
                 throw error
             }
             guard let httpResponse = response as? HTTPURLResponse else { throw GroqError.invalidResponse }
+            // Learn what's left of the daily allowance, so the app can move to
+            // on-device transcription before the cap rather than at it.
+            TranscriptionQuota.shared.note(model: resolvedModel, headers: { httpResponse.value(forHTTPHeaderField: $0) })
             guard httpResponse.statusCode == 200 else {
                 let errorBody = String(data: data, encoding: .utf8) ?? "Unknown error"
+                if httpResponse.statusCode == 429 {
+                    TranscriptionQuota.shared.noteRateLimited(
+                        model: resolvedModel, retryAfter: GroqError.retryAfter(httpResponse, body: errorBody))
+                    GroqWhisperRouter.shared.noteRateLimited(model: resolvedModel, body: errorBody)
+                }
                 APIDiagnostics.failure(kind: .transcription, source: source, model: resolvedModel,
                                        endpoint: "audio/transcriptions", started: started,
                                        response: httpResponse, body: errorBody)

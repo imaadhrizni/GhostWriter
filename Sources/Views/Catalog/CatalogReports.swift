@@ -317,7 +317,7 @@ struct ReportsView: View {
         if !bars.isEmpty { out.append(.bars(title: "Open value by account", bars: Array(bars), horizontal: true, unit: "")) }
         let rows = open.sorted { ($0.valueCents ?? 0) > ($1.valueCents ?? 0) }.prefix(50).map { p in
             [store.org(forProject: p.id)?.name ?? "—", p.name, p.stage.label,
-             p.valueCents.map { money($0, p.currency) } ?? "—"]
+             p.valueCents.map { catalogMoney($0, p.currency) } ?? "—"]
         }
         out.append(.table(headers: ["Account", "Project", "Stage", "Value"], rows: Array(rows)))
         return out
@@ -422,11 +422,7 @@ struct ReportsView: View {
         let open = projects.filter { $0.stage == .open && $0.valueCents != nil }
         let byCurrency = Dictionary(grouping: open, by: { $0.currency })
             .mapValues { $0.reduce(0) { $0 + ($1.valueCents ?? 0) } }
-        return byCurrency.keys.sorted().map { money(byCurrency[$0]!, $0) }.joined(separator: "; ")
-    }
-    private func money(_ cents: Int, _ currency: String) -> String {
-        let f = NumberFormatter(); f.numberStyle = .currency; f.currencyCode = currency; f.maximumFractionDigits = 0
-        return f.string(from: NSNumber(value: Double(cents) / 100)) ?? "\(cents / 100) \(currency)"
+        return byCurrency.keys.sorted().map { catalogMoney(byCurrency[$0]!, $0) }.joined(separator: "; ")
     }
     private func deadlineText(_ d: Date) -> String {
         let base = d.formatted(date: .abbreviated, time: .omitted)

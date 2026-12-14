@@ -47,9 +47,29 @@ extension AppSettings {
         static let notifyOnMeetingEnd     = "meeting.notifyOnMeetingEnd"
         static let retainMeetingAudio     = "meeting.retainAudio"
         static let frontMatterEnabled     = "meeting.frontMatterEnabled"
+        static let titleIncludesAccount   = "meeting.titleIncludesAccount"
+        static let micMuteEnabled         = "audio.micMute.enabled"
+        static let notesGroupByWeek       = "catalog.notes.groupByWeek"
+        static let meetingSplitMode       = "meeting.splitMode"
+        static let micMuteRestoreOnQuit   = "audio.micMute.restoreOnQuit"
+        static let micMuteOnStart         = "audio.micMute.onStart"
+        static let micMuteSeparateIcon    = "audio.micMute.separateIcon"
+        static let speakerIconEnabled     = "audio.speaker.iconEnabled"
+        static let micMuteAfterMeeting    = "audio.micMute.afterMeeting"
         static let diarizationEnabled     = "meeting.diarizationEnabled"
         static let offlineFallback        = "transcription.offlineFallback"
+        static let transcriptionQuotaRouting = "transcription.quotaRouting"
+        static let groqExtraWhisper = "transcription.groqExtraWhisper"
+        static let groqSegmentLength = "transcription.groqSegmentLength"
+        static let transcriptionOrder     = "transcription.engineOrder"
+        static let whisperKitEnabled      = "transcription.whisperKit.enabled"
+        static let whisperKitModel        = "transcription.whisperKit.model"
+        static let whisperKitUnloadMinutes = "transcription.whisperKit.unloadMinutes"
+        static let whisperKitFilterUncertain = "transcription.whisperKit.filterUncertain"
+        static let packShortSegments      = "meeting.packShortSegments"
+        static let transcriptionProvenance = "meeting.transcriptionProvenance"
         static let preferOnDeviceAI       = "ai.preferOnDevice"
+        static let onDeviceAIFallback     = "ai.onDeviceFallback"
         static let digestEnabled          = "digest.enabled"
         static let digestFrequency        = "digest.frequency"   // "daily" | "weekly" | "monthly" | "yearly"
         static let digestHour             = "digest.hour"        // 0–23
@@ -57,6 +77,7 @@ extension AppSettings {
         static let staleRelationshipDays  = "digest.staleDays"
         static let lastDigestDay          = "digest.lastDay"     // "yyyy-MM-dd" of last run
         static let transcriptionLanguage  = "transcription.language"
+        static let translateToEnglish     = "transcription.translateToEnglish"
         static let vocabulary             = "transcription.vocabulary"
         static let replacements           = "transcription.replacements"
         static let appProfiles            = "polishing.appProfiles"
@@ -102,7 +123,9 @@ extension AppSettings {
         static let networkShowTags        = "catalog.network.showTags"
         static let networkDerivedLinks    = "catalog.network.derivedLinks"
         static let networkAnimate         = "catalog.network.animate"
+        static let catalogSavedViews     = "catalog.savedViews"
         static let networkDormantDays     = "catalog.network.dormantDays"
+        static let actionMyNames          = "catalog.actions.myNames"
         static let uiDateFormat           = "ui.dateFormat"
         static let pdfPaperSize           = "export.pdfPaperSize"
         static let browserTabDetection    = "dictation.browserTabDetection"
@@ -145,8 +168,8 @@ extension AppSettings {
                           notesFolderPath, overlayMode,
                           summariesEnabled, actionItemsEnabled,
                           structuredExtraction, extractKeyFields, extractUnanswered, watchlistKeywords, draftGuidance, userDraftTemplates, openNotesExternally, topicChapters, talkTimeAnalytics, objectionIntel, agenticAsk, agenticAskMaxHops, liveAssistantEnabled, meetingPrepCard,
-                          notifyOnMeetingEnd, retainMeetingAudio, frontMatterEnabled,
-                          diarizationEnabled, offlineFallback, preferOnDeviceAI, transcriptionLanguage,
+                          notifyOnMeetingEnd, retainMeetingAudio, frontMatterEnabled, titleIncludesAccount, micMuteEnabled, notesGroupByWeek, micMuteRestoreOnQuit, micMuteOnStart, micMuteAfterMeeting, micMuteSeparateIcon, speakerIconEnabled, meetingSplitMode,
+                          diarizationEnabled, offlineFallback, transcriptionQuotaRouting, groqExtraWhisper, groqSegmentLength, transcriptionOrder, whisperKitEnabled, whisperKitModel, whisperKitUnloadMinutes, whisperKitFilterUncertain, translateToEnglish, packShortSegments, transcriptionProvenance, preferOnDeviceAI, onDeviceAIFallback, transcriptionLanguage,
                           digestEnabled, digestFrequency, digestHour, digestWeekday, staleRelationshipDays, lastDigestDay,
                           vocabulary, replacements, appProfiles, pasteOnlyApps,
                           dictationHistoryOn, dictationHistoryLimit,
@@ -162,7 +185,7 @@ extension AppSettings {
                           quickNotesFolderPath, quickNoteNotify,
                           localOnlyMode, redactionEnabled, redactEmails, redactPhones, redactNumbers,
                           autoTagging, errorNotifications, verboseLogging, modelFailover,
-                          networkShowNotes, networkShowTags, networkDerivedLinks, networkAnimate, networkDormantDays,
+                          networkShowNotes, networkShowTags, networkDerivedLinks, networkAnimate, networkDormantDays, catalogSavedViews, actionMyNames,
                           uiDateFormat, pdfPaperSize,
                           browserTabDetection, domainStyleRules,
                           saveDictations, dictationsFolderPath, dictationOrganization, audioImportMaxMB,
@@ -211,15 +234,36 @@ extension AppSettings {
         static let notifyOnMeetingEnd              = true
         static let retainMeetingAudio              = true
         static let frontMatterEnabled              = true
+        static let titleIncludesAccount            = true
+        static let meetingSplitMode                = MeetingSplitMode.ask
+        static let micMuteEnabled                  = true
+        static let notesGroupByWeek                = true   // Year › Month › Week › Day; off drops the Week level
+        static let micMuteRestoreOnQuit            = false
+        static let micMuteAfterMeeting             = true   // re-mute when a meeting ends
+        static let speakerIconEnabled              = true   // speaker status icon in the menu bar
+        static let micMuteSeparateIcon             = true   // own menu-bar icon for the mic
+        static let micMuteOnStart                  = true   // mic stays muted unless you unmute it on purpose
         static let diarizationEnabled              = true
         static let offlineFallback                 = true
+        static let transcriptionProvenance         = true   // note which engine transcribed what
+        static let packShortSegments               = true   // merge short phrases into one request
+        static let transcriptionQuotaRouting       = true   // go on-device before Groq's daily cap
+        static let groqExtraWhisper                = true   // spill onto Groq's other Whisper models first
+        static let groqSegmentLength               = "auto" // standard | long | auto — live segment ceiling when Groq leads
+        static let transcriptionOrder              = EngineOrder.defaultRaw   // groq → WhisperKit → Apple
+        static let whisperKitEnabled               = false  // on-device Whisper between Groq and Apple (needs a model download)
+        static let whisperKitModel                 = WhisperKitModel.defaultID
+        static let whisperKitFilterUncertain       = false  // keep uncertain speech (fewer gaps) rather than drop it (fewer invented words)
+        static let whisperKitUnloadMinutes         = 10     // free the model's memory after this long idle (0 = never)
         static let preferOnDeviceAI                = false
+        static let onDeviceAIFallback              = true   // Apple Intelligence steps in when Groq can't
         static let digestEnabled                   = false
         static let digestFrequency                 = "daily"
         static let digestHour                      = 9
         static let digestWeekday                   = 2       // Monday
         static let staleRelationshipDays           = 30
-        static let transcriptionLanguage           = "en"
+        static let translateToEnglish              = true   // speech in any language → English text
+        static let transcriptionLanguage           = "en"   // English output; blank = auto-detect (see Settings ▸ Transcription ▸ Language)
         static let dictationHistoryOn              = true
         static let dictationHistoryLimit           = 20
         static let captionLingerSeconds: Double    = 6.0
@@ -270,6 +314,8 @@ extension AppSettings {
         static let networkDerivedLinks             = true    // person/tag ↔ organisation links computed from notes
         static let networkAnimate                  = true    // live layout animation (off = settle instantly)
         static let networkDormantDays: Int         = 45      // days without a note before an account counts as dormant
+        static let catalogSavedViews               = ""      // JSON of saved Catalog list views (Action Items, POCs)
+        static let actionMyNames                   = ""      // extra names for the Action Items "Me" filter (comma-separated)
         static let uiDateFormat                    = "dd MMM yyyy"
         static let pdfPaperSize                     = "letter"   // "letter" | "a4"
         static let browserTabDetection             = true

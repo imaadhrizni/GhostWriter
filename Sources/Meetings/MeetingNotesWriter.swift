@@ -89,6 +89,7 @@ final class MeetingNotesWriter {
     // Filename/day stamps use the shared POSIX formatters in DateDisplay.
     private static let fileNameFormatter = DateDisplay.posixTimestamp
     private static let dayFormatter = DateDisplay.posixDay
+    static func timeText(_ date: Date) -> String { timeFormatter.string(from: date) }
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -371,17 +372,30 @@ final class MeetingNotesWriter {
     }
 
     /// Call when meeting mode stops. Writes a footer with duration.
-    func endSession(startedAt: Date) {
+    /// `transcriptionSources` (when part of the meeting ran on-device) becomes a "Transcription
+    /// Sources" section right under the footer, ahead of the AI sections.
+    func endSession(startedAt: Date, transcriptionSources: String? = nil) {
         guard let fileURL = currentFilePath else { return }
 
         let elapsed = Int(Date().timeIntervalSince(startedAt))
         let duration = String(format: "%d:%02d", elapsed / 60, elapsed % 60)
-        let footer = "\n---\n*Meeting duration: \(duration)*\n"
+        var footer = "\n---\n*Meeting duration: \(duration)*\n"
+        if let sources = transcriptionSources {
+            footer += "\n\(Self.sourcesHeading)\n\n\(sources)\n"
+        }
 
         append(footer, to: fileURL)
         lastCompletedFilePath = fileURL
         currentFilePath = nil
         Log.meeting.info("📝 Meeting notes saved")
+    }
+
+    static let sourcesHeading = "## Transcription Sources"
+
+    /// `text` without the "Transcription Sources" section — it is provenance for people,
+    /// not meeting content, so it must not reach a summarizer.
+    static func removingSourcesSection(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(?s)\n## Transcription Sources\n.*?(?=\n#|\z)"#, with: "\n", options: .regularExpression)
     }
 
     /// Appends an AI-generated summary section to a finished notes file.
@@ -708,9 +722,9 @@ final class MeetingNotesWriter {
     }
 
     /// Appends an italic event marker (e.g. "Transcription paused") with a timestamp.
-    func appendMarker(_ text: String) {
+    func appendMarker(_ text: String, at date: Date = Date()) {
         guard let fileURL = currentFilePath else { return }
-        let timestamp = Self.timeFormatter.string(from: Date())
+        let timestamp = Self.timeFormatter.string(from: date)
         append("*[\(timestamp)] — \(text)*\n\n", to: fileURL)
     }
 

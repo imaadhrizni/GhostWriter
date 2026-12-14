@@ -107,7 +107,12 @@ extension AppDelegate {
         guard !appState.isMeetingMode else { return }
         // Transcription needs the Groq key — fail fast with guidance instead of
         // silently producing an empty notes file.
-        guard KeychainService.groqAPIKey() != nil else {
+        // Local-only mode transcribes on-device and never calls Groq, so it needs no key.
+        // The key is only needed up front when Groq is the first engine; later in the order it's a fallback.
+        let usesGroq = EngineOrder.candidates(order: settings.transcriptionOrder, localOnly: settings.localOnlyMode,
+                                              whisperKitEnabled: settings.whisperKitEnabled, appleEnabled: settings.offlineFallback,
+                                              preferred: engineTimeline.preferred).first == .groq
+        guard !usesGroq || KeychainService.groqAPIKey() != nil else {
             showAPIKeyWindow()
             return
         }
@@ -131,6 +136,7 @@ extension AppDelegate {
         meetingStartTime = Date()
         meetingDetector.suppressed = true
         meetingNotes.beginSession()
+        engineTimeline.reset()
 
         // Retain the raw audio (opt-out) so a failed transcription can be
         // regenerated from the recording. Keyed to this meeting's note file.
@@ -167,7 +173,7 @@ extension AppDelegate {
         startMeetingTimer()
 
         // Update status bar icon
-        statusItem?.button?.image = NSImage(systemSymbolName: "headphones.circle.fill", accessibilityDescription: "Meeting Mode")
+        refreshStatusIcon()
 
         // Overlay behavior per settings: captions / minimal pill / hidden
         if let panel = overlayPanel {
@@ -201,7 +207,9 @@ extension AppDelegate {
         statusItem?.button?.title = String(format: " %d:%02d", elapsed / 60, elapsed % 60)
     }
 
-    func stopMeetingMode() {
+    /// `remute: false` is for a split (the next note starts straight away, so the
+    /// mic must stay as it is).
+    func stopMeetingMode(remute: Bool = true) {
         meetingTimer?.invalidate()
         meetingTimer = nil
         statusItem?.button?.title = ""
@@ -230,8 +238,8 @@ extension AppDelegate {
 
         // Flush the tail speech still sitting in the buffers — the last words of
         // a meeting must be transcribed, not discarded. (flush* resets the state.)
-        micMeetingQueue.sync { flushMicMeetingSegment() }
-        meetingQueue.sync { flushMeetingSegment() }
+        micMeetingQueue.sync { flushMicMeetingSegment(); drainMicSegments() }
+        meetingQueue.sync { flushMeetingSegment(); drainSystemSegments() }
 
         echoGateLock.lock()
         speakerLastActiveTime = nil
@@ -255,7 +263,16 @@ extension AppDelegate {
                 guard let self else { return }
                 await self.waitForPendingTranscriptions(timeout: 20)
                 await self.finalRetryPass()
-                self.meetingNotes.endSession(startedAt: start)
+                // Provenance: which engine transcribed what (the retry pass above may add to it).
+                let timeline = self.engineTimeline.snapshot
+                let recordSources = self.settings.transcriptionProvenance
+                self.meetingNotes.endSession(
+                    startedAt: start,
+                    transcriptionSources: recordSources
+                        ? timeline.sourcesSection(timeFormat: { MeetingNotesWriter.timeText($0) }) : nil)
+                if recordSources, let noteURL = self.meetingNotes.lastCompletedFilePath {
+                    MeetingNotesWriter.addFrontMatterFields(timeline.frontMatterFields, to: noteURL)
+                }
                 // Finish the recording and record its path on the note before the
                 // refinement pass writes the rest of the front-matter.
                 if let retainer, let audioURL = await retainer.finish(),
@@ -275,7 +292,10 @@ extension AppDelegate {
             self.appState.isSpeakerActive = false
             LiveMeetingAssistant.shared.stop()
             self.meetingModeMenuItem?.title = "Start Meeting"
-            self.statusItem?.button?.image = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "GhostWriter")
+            MainActor.assumeIsolated {
+                if remute { self.applyMuteAfterMeeting() }
+                self.refreshStatusIcon()
+            }
 
             if let panel = self.overlayPanel {
                 panel.ignoresMouseEvents = true  // restore pass-through

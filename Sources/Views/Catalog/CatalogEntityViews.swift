@@ -34,7 +34,7 @@ struct EntityList: View {
             Divider()
             Group {
                 switch section {
-                case .dashboard, .map, .network, .notes, .recordings, .poc, .radar, .questions, .reports: EmptyView()   // handled by CatalogView
+                case .dashboard, .map, .notes, .recordings, .poc, .radar, .questions, .actions, .reports: EmptyView()   // handled by CatalogView
                 case .organisations: orgList
                 case .people:        peopleList
                 case .projects:      projectList
@@ -125,19 +125,18 @@ struct EntityList: View {
         let filtered = search.isEmpty ? all : all.filter { matches($0.0.name) }.map { ($0.0, 0) }
         return List(selection: $selID) {
             ForEach(filtered, id: \.0.id) { org, depth in
-                HStack(spacing: 6) {
-                    if depth > 0 {
-                        Image(systemName: "arrow.turn.down.right").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                    Text(org.name)
-                    Spacer()
+                EntityRow(title: org.name,
+                          subtitle: noteCountText(store.notes(forOrg: org.id, includingDescendants: true).count),
+                          tint: CatalogSection.organisations.tint, square: true) {
                     RelationshipBadge(org.relationship)
                 }
-                .padding(.leading, CGFloat(depth) * 12)
+                .padding(.leading, CGFloat(depth) * 14)
                 .tag(org.id)
             }
         }
     }
+
+    private func noteCountText(_ n: Int) -> String { n == 0 ? "No notes yet" : "\(n) note\(n == 1 ? "" : "s")" }
 
     /// One rendered line of the People list — either a type header (grouping) or
     /// a person under it. Depth drives indentation, mirroring the org/project
@@ -181,12 +180,10 @@ struct EntityList: View {
             }
             .padding(.leading, CGFloat(depth) * 14).padding(.top, 2)
         case .person(let p, let depth):
-            let subtitle = [p.designation, p.email].compactMap { $0 }.first
-            VStack(alignment: .leading, spacing: 1) {
-                Text(p.name)
-                if let subtitle {
-                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }
+            EntityRow(title: p.name, subtitle: [p.designation, p.email].compactMap { $0 }.first,
+                      tint: CatalogSection.people.tint) {
+                let n = store.notes(forPerson: p.id).count
+                if n > 0 { Text("\(n)").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
             }
             .padding(.leading, CGFloat(depth) * 14).tag(p.id)
         }
@@ -236,19 +233,12 @@ struct EntityList: View {
     private var projectList: some View {
         List(sortedProjects.filter { matches($0.project.name) }, id: \.project.id, selection: $selID) { row in
             let p = row.project
-            HStack(spacing: 6) {
-                if row.depth > 0 {
-                    Image(systemName: "arrow.turn.down.right")
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .padding(.leading, CGFloat(row.depth - 1) * 14)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(p.name).lineLimit(1)
-                    Text(store.org(forProject: p.id).map { store.orgPath(of: $0.id) } ?? "No organisation")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }
+            EntityRow(title: p.name,
+                      subtitle: store.org(forProject: p.id).map { store.orgPath(of: $0.id) } ?? "No organisation",
+                      tint: CatalogSection.projects.tint, square: true) {
+                StageBadge(p.stage)
             }
-            .padding(.vertical, 3)
+            .padding(.leading, CGFloat(row.depth) * 14)
             .tag(p.id)
         }
     }
@@ -274,7 +264,7 @@ struct EntityList: View {
 
     private func add() {
         switch section {
-        case .map, .network: break
+        case .map: break
         case .organisations: selID = store.addOrg(name: "New Organisation").id
         case .people:        selID = store.addPerson(name: "New Person").id
         case .projects:      selID = store.addProject(name: "New Project").id
@@ -285,7 +275,7 @@ struct EntityList: View {
             var name = "New Tag", n = 2
             while existing.contains(name.lowercased()) { name = "New Tag \(n)"; n += 1 }
             selID = store.addTag(name: name).id
-        case .dashboard, .notes, .recordings, .poc, .radar, .questions, .reports:   break
+        case .dashboard, .notes, .recordings, .poc, .radar, .questions, .actions, .reports:   break
         }
     }
 }
@@ -319,7 +309,7 @@ struct EntityEditorView: View {
 
     var body: some View {
         switch section {
-        case .dashboard, .map, .network, .recordings, .poc, .radar, .questions, .reports: EmptyView()
+        case .dashboard, .map, .recordings, .poc, .radar, .questions, .actions, .reports: EmptyView()
         case .organisations:
             if let o = store.org(id) { OrgEditor(store: store, org: o, onDelete: onDelete) } else { missing }
         case .people:
@@ -392,7 +382,21 @@ struct OrgEditor: View {
         Binding(get: { draft.aliases.joined(separator: ", ") }, set: { draft.aliases = splitList($0) })
     }
 
+    private var header: some View {
+        let notes = store.notes(forOrg: draft.id, includingDescendants: true)
+        return RecordHeader(
+            title: draft.name, subtitle: draft.parentID == nil ? nil : store.orgPath(of: draft.id),
+            tint: CatalogSection.organisations.tint, square: true,
+            stats: [RecordStat(value: "\(notes.count)", label: "notes"),
+                    RecordStat(value: "\(store.projects(forOrg: draft.id).count)", label: "projects"),
+                    RecordStat(value: "\(store.peopleFromNotes(forOrg: draft.id).count)", label: "people"),
+                    RecordStat(value: catalogRecency(notes.compactMap(\.date).max()), label: "last note")],
+            chips: { RelationshipBadge(draft.relationship) })
+    }
+
     var body: some View {
+        VStack(spacing: 0) {
+        header
         Form {
             Section {
                 TextField("Name", text: $draft.name).onSubmit(commit)
@@ -430,6 +434,7 @@ struct OrgEditor: View {
             Section { Button("Delete Organisation", role: .destructive) { store.deleteOrg(draft.id); onDelete() } }
         }
         .formStyle(.grouped)
+        }
         .navigationTitle(draft.name.isEmpty ? "Organisation" : draft.name)
         .onDisappear(perform: commit)
     }
@@ -448,7 +453,24 @@ struct PersonEditor: View {
     private func commit() { store.update(draft) }
     @State private var showManageTypes = false
 
+    private var header: some View {
+        let notes = store.notes(forPerson: draft.id)
+        return RecordHeader(
+            title: draft.name,
+            subtitle: [draft.designation, draft.email].compactMap { $0 }.first,
+            tint: CatalogSection.people.tint,
+            stats: [RecordStat(value: "\(notes.count)", label: "notes"),
+                    RecordStat(value: catalogRecency(notes.compactMap(\.date).max()), label: "last note")],
+            chips: {
+                if let t = draft.typeID, let type = store.doc.personTypes.first(where: { $0.id == t }) {
+                    StatusChip(text: type.name, tint: CatalogSection.people.tint)
+                }
+            })
+    }
+
     var body: some View {
+        VStack(spacing: 0) {
+        header
         Form {
             Section {
                 TextField("Name", text: $draft.name).onSubmit(commit)
@@ -475,6 +497,7 @@ struct PersonEditor: View {
             Section { Button("Delete Person", role: .destructive) { store.deletePerson(draft.id); onDelete() } }
         }
         .formStyle(.grouped)
+        }
         .navigationTitle(draft.name.isEmpty ? "Person" : draft.name)
         .onDisappear(perform: commit)
         .sheet(isPresented: $showManageTypes) { ManageTypesSheet(store: store) }
@@ -814,7 +837,26 @@ struct ProjectEditor: View {
                 set: { draft.valueCents = Double($0).map { Int(($0 * 100).rounded()) } })
     }
 
+    private var header: some View {
+        let notes = store.notes(forProject: draft.id)
+        let value = draft.valueCents.map { catalogMoney($0, draft.currency) } ?? "—"
+        return RecordHeader(
+            title: draft.name,
+            subtitle: store.org(forProject: draft.id).map { store.orgPath(of: $0.id) },
+            tint: CatalogSection.projects.tint, square: true,
+            stats: [RecordStat(value: "\(notes.count)", label: "notes"),
+                    RecordStat(value: "\(draft.pocs.count)", label: "POCs"),
+                    RecordStat(value: value, label: "value"),
+                    RecordStat(value: catalogRecency(notes.compactMap(\.date).max()), label: "last note")],
+            chips: {
+                StageBadge(draft.stage)
+                if draft.archived { StatusChip(text: "Archived", systemImage: "archivebox", tint: .secondary) }
+            })
+    }
+
     var body: some View {
+        VStack(spacing: 0) {
+        header
         Form {
             Section {
                 TextField("Name", text: $draft.name).onSubmit(commit)
@@ -873,6 +915,7 @@ struct ProjectEditor: View {
             Section { Button("Delete Project", role: .destructive) { store.deleteProject(draft.id); onDelete() } }
         }
         .formStyle(.grouped)
+        }
         .navigationTitle(draft.name.isEmpty ? "Project" : draft.name)
         // Repair a legacy orphan root project: give it an org on open.
         .onAppear {

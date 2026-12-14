@@ -284,8 +284,6 @@ final class TextPolisher {
     /// Groq API key — read from Keychain (never stored in source).
     private var apiKey: String { KeychainService.groqAPIKey() ?? "" }
 
-    /// OpenAI-compatible API base URL (Groq by default; user-configurable).
-    private var baseURL: String { AppSettings.shared.apiBaseURL }
     private let session = URLSession.shared
     // Model ids resolve the user's choice against Groq's live catalog (see
     // ModelResolver): an unavailable pick routes to the best available fallback
@@ -326,7 +324,7 @@ final class TextPolisher {
     /// tag edit would force a re-summary) and wastes input tokens. The body is
     /// what we actually summarize.
     private static func summarizableBody(_ text: String) -> String {
-        FrontMatter.body(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        MeetingNotesWriter.removingSourcesSection(FrontMatter.body(text)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Model id under which on-device (Apple Intelligence) results are cached,
@@ -335,9 +333,8 @@ final class TextPolisher {
     static let appleModelID = "apple-on-device"
     private static let appleFooter = "\n\n_— generated on-device with Apple Intelligence_"
 
-    /// Run a cached generation with graceful degradation:
-    ///  • Local-only mode → straight to the on-device model (never touches the network).
-    ///  • Otherwise → Groq first; on failure, fall back to the on-device model.
+    /// Run a cached generation with graceful degradation, in the order `TextFlow` decides
+    /// (Local-only → Apple only; "Apple first" → Apple then Groq; default → Groq then Apple).
     /// Cloud results cache under the Groq model id, on-device under `appleModelID`;
     /// both are consulted on lookup so an offline result is reused next time too.
     private func generateCached(kind: AICache.Kind, source: String, version: Int,
@@ -353,30 +350,19 @@ final class TextPolisher {
             AICache.shared.store(out, kind: kind, source: source, model: Self.appleModelID, version: version)
             return out
         }
-        // Local-only mode: on-device only, never touches the network.
-        if AppSettings.shared.localOnlyMode {
-            if let a = await apple() { return storeApple(a) }
-            throw GroqError.apiError(statusCode: 0,
-                message: "On-device AI unavailable. \(AppleIntelligence.unavailableReason ?? "")")
+        let result = try await TextFlow.run(appleFirstAllowed: true, hasGroqKey: !apiKey.isEmpty, groq: groq, apple: apple)
+        switch result.engine {
+        case .apple: return storeApple(result.value)
+        case .groq:
+            AICache.shared.store(result.value, kind: kind, source: source, model: model, version: version)
+            return result.value
         }
-        // User preference: prefer the on-device model when it's available, and
-        // only fall back to Groq if it isn't (or produced nothing).
-        if AppSettings.shared.preferOnDeviceAI, AppleIntelligence.isAvailable {
-            if let a = await apple() { return storeApple(a) }
-        }
-        guard !apiKey.isEmpty else {
-            if let a = await apple() { return storeApple(a) }
-            throw GroqError.missingAPIKey
-        }
-        do {
-            let r = try await groq()
-            AICache.shared.store(r, kind: kind, source: source, model: model, version: version)
-            return r
-        } catch {
-            // Groq failed (rate limit, offline, …) — try the on-device model.
-            if let a = await apple() { return storeApple(a) }
-            throw error
-        }
+    }
+
+    /// Groq first, Apple Intelligence when Groq can't — for tasks that aren't cached and where
+    /// speed matters, so the user's "Apple first" choice doesn't apply. Order lives in `TextFlow`.
+    private func withOnDeviceFallback<T>(apple: () async -> T?, groq: () async throws -> T) async throws -> T {
+        try await TextFlow.run(appleFirstAllowed: false, hasGroqKey: !apiKey.isEmpty, groq: groq, apple: apple).value
     }
 
     // MARK: - Polishing
@@ -387,13 +373,6 @@ final class TextPolisher {
     ///   - appContext: The currently active application info
     /// - Returns: Polished, context-appropriate text
     func polish(rawText: String, appContext: AppContext) async throws -> String {
-        guard !apiKey.isEmpty else {
-            // If no API key, return raw text (graceful degradation)
-            return rawText
-        }
-        // Local-only mode never contacts the network — skip polishing.
-        guard !AppSettings.shared.localOnlyMode else { return rawText }
-
         let systemPrompt = buildSystemPrompt(for: appContext)
         let userPrompt = """
         Polish the following dictated text. Return ONLY the polished text, nothing else.
@@ -412,9 +391,11 @@ final class TextPolisher {
             max_tokens: 2048
         )
 
-        // Graceful degradation: on any failure, return the raw text unchanged.
+        // Graceful degradation: Groq → Apple Intelligence → the raw text unchanged.
         do {
-            return try await send(requestBody, timeout: 15, source: "Dictation polish")
+            return try await withOnDeviceFallback(
+                apple: { await AppleIntelligence.polish(rawText: rawText, systemPrompt: systemPrompt) },
+                groq: { try await self.send(requestBody, timeout: 15, source: "Dictation polish") })
         } catch {
             Log.api.warning("⚠️ Polishing failed — returning raw text")
             return rawText
@@ -423,24 +404,11 @@ final class TextPolisher {
 
     // MARK: - Meeting Summaries
 
-    /// Summarize a meeting transcript. Sections come from the meeting
-    /// template; Action Items is appended when enabled.
-    func summarize(transcript: String,
-                   template: SummaryTemplate = .builtIn(.general),
-                   includeSummary: Bool = true,
-                   includeActionItems: Bool = true,
-                   includeStructured: Bool = false,
-                   includeOpenQuestions: Bool = false) async throws -> String {
-        guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
-        guard includeSummary || includeActionItems || includeStructured || includeOpenQuestions else {
-            throw GroqError.invalidResponse
-        }
-
-        // Long meetings exceed the context window. Rather than dropping the
-        // opening (a tail-only clip), map-reduce: condense the whole meeting in
-        // chunks first, so early decisions survive into the summary.
-        let clipped = await condenseIfNeeded(transcript, cap: AppSettings.shared.summaryContextChars)
-
+    /// The section instructions a meeting summary is asked to produce — one list shared by
+    /// the Groq prompt and the on-device (Apple Intelligence) fallback, so both ask for
+    /// exactly the same document.
+    static func summarySections(template: SummaryTemplate, includeSummary: Bool, includeActionItems: Bool,
+                                includeStructured: Bool, includeOpenQuestions: Bool) -> [String] {
         var sections: [String] = []
         if includeSummary {
             sections.append(contentsOf: template.summarySections)
@@ -467,6 +435,30 @@ final class TextPolisher {
             A section with the exact heading "## Action Items" containing a Markdown task list. Format each item as "- [ ] <action> — @<owner> (due: <date>)". Append "@<owner>" (one word, no spaces) only when the transcript makes the responsible person clear, and "(due: <date>)" only when a deadline is stated; otherwise leave that part off. If there are no action items, still include the heading with "_None_" as its body.
             """)
         }
+        return sections
+    }
+
+    /// Summarize a meeting transcript. Sections come from the meeting
+    /// template; Action Items is appended when enabled.
+    func summarize(transcript: String,
+                   template: SummaryTemplate = .builtIn(.general),
+                   includeSummary: Bool = true,
+                   includeActionItems: Bool = true,
+                   includeStructured: Bool = false,
+                   includeOpenQuestions: Bool = false) async throws -> String {
+        guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
+        guard includeSummary || includeActionItems || includeStructured || includeOpenQuestions else {
+            throw GroqError.invalidResponse
+        }
+
+        // Long meetings exceed the context window. Rather than dropping the
+        // opening (a tail-only clip), map-reduce: condense the whole meeting in
+        // chunks first, so early decisions survive into the summary.
+        let clipped = await condenseIfNeeded(transcript, cap: AppSettings.shared.summaryContextChars)
+
+        let sections = Self.summarySections(
+            template: template, includeSummary: includeSummary, includeActionItems: includeActionItems,
+            includeStructured: includeStructured, includeOpenQuestions: includeOpenQuestions)
 
         let requestBody = ChatRequest(
             model: model,
@@ -548,7 +540,6 @@ final class TextPolisher {
     /// a timestamp that appears in the transcript (lines start with `**[HH:MM:SS]**`).
     /// Returns Markdown bullet lines, or "" when there's too little to segment.
     func chapters(transcript: String) async throws -> String {
-        guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
         let clipped = String(transcript.suffix(AppSettings.shared.summaryContextChars))
 
         let requestBody = ChatRequest(
@@ -565,7 +556,9 @@ final class TextPolisher {
             max_tokens: 400
         )
 
-        let content = try await send(requestBody, timeout: 30, source: "Chapters", overflow: true)
+        let content = try await withOnDeviceFallback(
+            apple: { await AppleIntelligence.chapters(transcript: transcript) },
+            groq: { try await self.send(requestBody, timeout: 30, source: "Chapters", overflow: true) })
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed == "NONE" ? "" : trimmed
     }
@@ -576,7 +569,6 @@ final class TextPolisher {
     /// line, no bullets/numbering, or "" when none are stated. Used by the
     /// Catalog's POC tracker to seed criteria from an opportunity's meetings.
     func extractPocCriteria(transcript: String) async throws -> [String] {
-        guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
         let clipped = String(Self.summarizableBody(transcript).prefix(20_000))
         let requestBody = ChatRequest(
             model: model,   // measurable-criterion extraction is judgment-heavy — use the polishing model
@@ -595,7 +587,10 @@ final class TextPolisher {
             temperature: 0.2,
             max_tokens: 400
         )
-        let raw = try await send(requestBody, timeout: 40, source: "POC criteria").trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = try await withOnDeviceFallback(
+            apple: { await AppleIntelligence.pocCriteria(transcript: clipped) },
+            groq: { try await self.send(requestBody, timeout: 40, source: "POC criteria") })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.uppercased() == "NONE" { return [] }
         return raw.components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "-*• \t")) }
@@ -609,7 +604,6 @@ final class TextPolisher {
     /// `### Objections` and/or `### Competitors` sub-section, or "" when neither
     /// is present. Draws only from the transcript — never invents.
     func extractObjectionsAndCompetitors(transcript: String) async throws -> String {
-        guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
         let clipped = String(Self.summarizableBody(transcript).prefix(20_000))
         let requestBody = ChatRequest(
             model: model,   // nuanced sales-signal reading — use the polishing model
@@ -641,7 +635,9 @@ final class TextPolisher {
             temperature: 0.2,
             max_tokens: 700
         )
-        let raw = try await send(requestBody, timeout: 40, source: "Objections & competitors", overflow: true)
+        let raw = try await withOnDeviceFallback(
+            apple: { await AppleIntelligence.objections(transcript: clipped) },
+            groq: { try await self.send(requestBody, timeout: 40, source: "Objections & competitors", overflow: true) })
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.uppercased() == "NONE" ? "" : raw
     }
@@ -903,7 +899,6 @@ final class TextPolisher {
     }
 
     func liveBrief(transcript: String, template: SummaryTemplate = .builtIn(.general)) async throws -> LiveBrief {
-        guard !apiKey.isEmpty else { throw GroqError.missingAPIKey }
         // Recent context only — the running meeting, not the whole archive.
         let clipped = String(transcript.suffix(9_000))
         let body = ChatRequest(
@@ -921,7 +916,9 @@ final class TextPolisher {
             temperature: 0.2,
             max_tokens: 400
         )
-        let content = try await send(body, timeout: 20, role: .lightweight, source: "Live brief")
+        let content = try await withOnDeviceFallback(
+            apple: { await AppleIntelligence.liveBrief(transcript: clipped) },
+            groq: { try await self.send(body, timeout: 20, role: .lightweight, source: "Live brief") })
         return Self.parseLiveBrief(content)
     }
 
@@ -958,8 +955,6 @@ final class TextPolisher {
     func agendaStatus(userAgenda: [String], knownDynamic: [String] = [],
                       transcript: String, preferFast: Bool = true) async -> AgendaStatus {
         let items = userAgenda.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        guard !apiKey.isEmpty else { return AgendaStatus(userCovered: Array(repeating: false, count: items.count)) }
-
         // Discovery reads the whole meeting, not just the tail, so a topic from
         // early on isn't forgotten once it scrolls out of the recent window.
         let clipped = String(transcript.suffix(AppSettings.shared.summaryContextChars))
@@ -991,7 +986,9 @@ final class TextPolisher {
             temperature: 0,
             max_tokens: 220
         )
-        guard let content = try? await send(body, timeout: 18, role: preferFast ? .lightweight : .summary, source: "Agenda coverage"),
+        guard let content = try? await withOnDeviceFallback(
+                apple: { await AppleIntelligence.agenda(numberedAgenda: numberedAgenda, knownList: knownList, transcript: clipped) },
+                groq: { try await self.send(body, timeout: 18, role: preferFast ? .lightweight : .summary, source: "Agenda coverage") }),
               let obj = Self.firstJSONObject(in: content)
         else { return AgendaStatus(userCovered: Array(repeating: false, count: items.count)) }
 
@@ -1154,7 +1151,7 @@ final class TextPolisher {
     /// yields empty values, exactly like the three calls it replaces). A head +
     /// tail clip keeps both the opening (best for the title/topic) and the late
     /// decisions (best for fields) in view.
-    func extractMeetingFacts(transcript: String, includeTitle: Bool,
+    func extractMeetingFacts(transcript: String, includeTitle: Bool, topicOnlyTitle: Bool = false,
                              includePeople: Bool, fields: [ExtractionField]) async -> MeetingFacts {
         guard !apiKey.isEmpty else { return MeetingFacts() }
         let body = Self.summarizableBody(transcript)
@@ -1163,14 +1160,18 @@ final class TextPolisher {
             : body
 
         var keys: [String] = []
-        if includeTitle {
+        if includeTitle && topicOnlyTitle {
+            // The account name is prefixed by the app ("Acme: …"), so the model
+            // supplies only the short topic.
+            keys.append(#""title": a short, meaningful 2-5 word Title-Case topic for the meeting (what it is about, e.g. "SSO Rollout Kickoff") — do NOT include the customer, partner or company name, a date, or quotes,"#)
+        } else if includeTitle {
             keys.append(#""title": a concise 3-7 word Title-Case name for the meeting, like an email subject (name the topic and, if clear, the party) — no date, no quotes,"#)
         }
         keys.append(#""topics": 3-6 short lowercase hyphenated subject tags (e.g. ["budget-review","q3-roadmap"]),"#)
         keys.append(includePeople
             ? #""people": array of participant/person names mentioned (proper case, e.g. ["Priya Fernando"]),"#
             : #""people": [] (leave empty),"#)
-        keys.append(#""customer": the customer/client/company name if this is about one, else null,"#)
+        keys.append(#""customer": the customer, partner or client company name if this is about one, else null,"#)
         keys.append(fields.isEmpty
             ? #""project": the project or product name if one is central, else null."#
             : #""project": the project or product name if one is central, else null,"#)
@@ -1271,28 +1272,26 @@ final class TextPolisher {
         }
     }
 
-    private func perform(_ body: ChatRequest, timeout: TimeInterval, source: String,
-                         retries: Int? = nil) async throws -> String {
-        var body = body
-        // Reasoning models (gpt-oss) burn the token budget on hidden reasoning;
-        // cap the effort so the visible answer still fits.
+    /// The JSON payload for a chat call plus the tokens it will count against Groq's
+    /// tokens-per-minute allowance (~4 characters per token is close enough to pace by).
+    /// Reasoning models (gpt-oss) burn the token budget on hidden reasoning, so their effort
+    /// is capped to keep the visible answer inside the budget.
+    private static func encode(_ request: ChatRequest) throws -> (payload: Data, estimatedTokens: Int) {
+        var body = request
         if body.model.contains("gpt-oss"), body.reasoning_effort == nil { body.reasoning_effort = "low" }
         let payload = try JSONEncoder().encode(body)
-        let url = URL(string: "\(baseURL)/chat/completions")!
+        return (payload, payload.count / 4 + body.max_tokens)
+    }
+
+    private func perform(_ body: ChatRequest, timeout: TimeInterval, source: String,
+                         retries: Int? = nil) async throws -> String {
+        let (payload, estimatedTokens) = try Self.encode(body)
         let key = apiKey
         let modelID = body.model
 
-        // Groq counts input + max_tokens against the tokens-per-minute allowance;
-        // ~4 characters per token is close enough to pace by.
-        let estimatedTokens = payload.count / 4 + body.max_tokens
-
         return try await AIGate.shared.run(.chat, model: modelID, estimatedTokens: estimatedTokens,
                                            retries: retries) { [session] in
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.timeoutInterval = timeout
+            var request = GroqRequest.make("chat/completions", key: key, timeout: timeout, contentType: "application/json")
             request.httpBody = payload
 
             let started = Date()
@@ -1315,6 +1314,9 @@ final class TextPolisher {
                 if let u = GroqError.tokenUsage(in: errBody) {
                     await AIGate.shared.noteBudget(model: modelID, limit: u.limit, remaining: u.limit - u.used)
                 }
+                if let ceiling = GroqError.requestCeiling(in: errBody) {
+                    await AIGate.shared.noteCeiling(model: modelID, limit: ceiling)
+                }
                 throw GroqError.http(http, body: errBody)
             }
             let result: ChatResponse
@@ -1327,6 +1329,7 @@ final class TextPolisher {
                 throw error
             }
             Self.recordUsage(result)
+            if let prompt = result.usage?.prompt_tokens { await AIGate.shared.noteSuccess(model: modelID, promptTokens: prompt) }
             APIUsageLog.shared.recordChat(source: source, model: modelID,
                                           inputTokens: result.usage?.prompt_tokens ?? 0,
                                           outputTokens: result.usage?.completion_tokens ?? 0,
@@ -1393,24 +1396,14 @@ final class TextPolisher {
         var body = body
         body.stream = true
         body.stream_options = .init(include_usage: true)
-        if body.model.contains("gpt-oss"), body.reasoning_effort == nil { body.reasoning_effort = "low" }
-        let payload = try JSONEncoder().encode(body)
-        let url = URL(string: "\(baseURL)/chat/completions")!
+        let (payload, estimatedTokens) = try Self.encode(body)
         let key = apiKey
         let modelID = body.model
 
-        // Groq counts input + max_tokens against the tokens-per-minute allowance;
-        // ~4 characters per token is close enough to pace by.
-        let estimatedTokens = payload.count / 4 + body.max_tokens
-
         return try await AIGate.shared.run(.chat, model: modelID, estimatedTokens: estimatedTokens,
                                            retries: retries) { [session] in
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            request.timeoutInterval = timeout
+            var request = GroqRequest.make("chat/completions", key: key, timeout: timeout,
+                                           contentType: "application/json", accept: "text/event-stream")
             request.httpBody = payload
 
             let started = Date()
@@ -1434,6 +1427,9 @@ final class TextPolisher {
                 if let u = GroqError.tokenUsage(in: errText) {
                     await AIGate.shared.noteBudget(model: modelID, limit: u.limit, remaining: u.limit - u.used)
                 }
+                if let ceiling = GroqError.requestCeiling(in: errText) {
+                    await AIGate.shared.noteCeiling(model: modelID, limit: ceiling)
+                }
                 throw GroqError.http(http, body: errText)
             }
 
@@ -1456,6 +1452,7 @@ final class TextPolisher {
 
             if let usage {
                 UsageStats.shared.recordChat(inputTokens: usage.prompt_tokens, outputTokens: usage.completion_tokens)
+                await AIGate.shared.noteSuccess(model: modelID, promptTokens: usage.prompt_tokens)
             }
             APIUsageLog.shared.recordChat(source: source, model: modelID,
                                           inputTokens: usage?.prompt_tokens ?? 0,

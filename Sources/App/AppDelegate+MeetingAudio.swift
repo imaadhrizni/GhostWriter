@@ -28,6 +28,7 @@ extension AppDelegate {
 
     func processMicMeetingBuffer(_ buffer: Data, isVoice: Bool) {
         let now = Date()
+        if let due = micSegmentPacker.releaseDue(now: now) { transcribeSegment(due, showCaption: false) }
 
         // Echo suppression: if the speaker was active within the gate window, the
         // mic is almost certainly hearing the remote party through the speaker, not
@@ -44,7 +45,7 @@ extension AppDelegate {
         let isVoice = isVoice && !speakerActive
 
         if isVoice {
-            if micMeetingSpeechBuffer.isEmpty { micMeetingSegmentStart = now }
+            if micMeetingSpeechBuffer.isEmpty { micMeetingSegmentStart = now; micSegmentPacker.speechStarted() }
             micMeetingSpeechBuffer.append(buffer)
             micMeetingLastVoiceTime = now
             if let start = micMeetingSegmentStart,
@@ -70,28 +71,21 @@ extension AppDelegate {
         let minBytes = 16000 * 2 / 2
         guard captured.count >= minBytes else { return }
 
-        beginPendingTranscription()
-        Task {
-            defer { self.endPendingTranscription() }
-            do {
-                let text = try await transcribeWithFallback(captured, context: self.meetingNotes.promptContext)
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty,
-                      !self.whisperHallucinations.contains(trimmed.lowercased()) else { return }
-                Log.meeting.debug("🎤 You: segment transcribed (\(trimmed.count) chars)")
-                self.meetingNotes.append(segment: trimmed, speaker: "You", at: capturedAt)
-            } catch {
-                Log.meeting.error("❌ Mic transcription error: \(error.localizedDescription)")
-                await MainActor.run { [weak self] in
-                    self?.enqueueFailedSegment(audio: captured, speaker: "You", capturedAt: capturedAt)
-                }
-            }
-        }
+        let segment = SegmentPacker.Segment(audio: captured, capturedAt: capturedAt, speaker: "You")
+        guard settings.packShortSegments else { transcribeSegment(segment, showCaption: false); return }
+        micSegmentPacker.maxSeconds = meetingMaxSegmentSeconds
+        for ready in micSegmentPacker.offer(segment, now: Date()) { transcribeSegment(ready, showCaption: false) }
+    }
+
+    /// Send the mic channel's held short segment, if any (call on micMeetingQueue).
+    func drainMicSegments() {
+        if let held = micSegmentPacker.drain() { transcribeSegment(held, showCaption: false) }
     }
 
     func processMeetingBuffer(_ buffer: Data, isVoice: Bool, rms: Float) {
         // Must be called on meetingQueue
         let now = Date()
+        if let due = systemSegmentPacker.releaseDue(now: now) { transcribeSegment(due, showCaption: true) }
 
         if isVoice {
             // Mark the speaker as active so the mic path can suppress echo.
@@ -101,6 +95,7 @@ extension AppDelegate {
 
             if meetingSpeechBuffer.isEmpty {
                 meetingSegmentStart = now
+                systemSegmentPacker.speechStarted()
                 DispatchQueue.main.async { [weak self] in
                     self?.appState.isSpeakerActive = true
                     self?.appState.audioLevel = rms
@@ -157,12 +152,14 @@ extension AppDelegate {
             guard let self else { return }
             for var segment in pending {
                 do {
-                    let text = try await self.transcribeWithFallback(segment.audio, context: self.meetingNotes.promptContext)
+                    let text = try await self.transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt)
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty, !self.whisperHallucinations.contains(trimmed.lowercased()) {
                         self.meetingNotes.append(segment: trimmed, speaker: segment.speaker, at: segment.capturedAt)
                         Log.meeting.info("✅ Recovered segment from \(segment.capturedAt)")
                     }
+                } catch let error as OfflineTranscriber.OfflineError where error.isNoSpeech {
+                    continue   // no words in it — not a failure worth retrying or flagging
                 } catch {
                     segment.attempts += 1
                     if segment.attempts >= self.maxRetryAttempts {
@@ -206,7 +203,7 @@ extension AppDelegate {
 
         for segment in pending {
             do {
-                let text = try await transcribeWithFallback(segment.audio, context: meetingNotes.promptContext)
+                let text = try await transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, !whisperHallucinations.contains(trimmed.lowercased()) {
                     meetingNotes.append(segment: trimmed, speaker: segment.speaker, at: segment.capturedAt)
@@ -244,33 +241,56 @@ extension AppDelegate {
             return
         }
 
-        let speakerLabel = diarizedSpeakerLabel(for: capturedAudio)
+        let segment = SegmentPacker.Segment(audio: capturedAudio, capturedAt: capturedAt,
+                                            speaker: diarizedSpeakerLabel(for: capturedAudio))
+        guard settings.packShortSegments else { transcribeSegment(segment, showCaption: true); return }
+        systemSegmentPacker.maxSeconds = meetingMaxSegmentSeconds
+        for ready in systemSegmentPacker.offer(segment, now: Date()) { transcribeSegment(ready, showCaption: true) }
+    }
 
+    /// Send the system channel's held short segment, if any (call on meetingQueue).
+    func drainSystemSegments() {
+        if let held = systemSegmentPacker.drain() { transcribeSegment(held, showCaption: true) }
+    }
+
+    /// Transcribe a meeting segment and record which engine did it. A change of engine
+    /// (Groq → on-device because its quota ran low, and back) leaves a marker in the note
+    /// at that point, stamped with when the speech was captured.
+    func transcribeMeetingSegment(_ audio: Data, capturedAt: Date) async throws -> String {
+        let (text, engine) = try await transcribeTracked(audio, context: meetingNotes.promptContext, engine: engineTimeline.preferred)
+        let seconds = AudioTranscoder.seconds(ofPCMBytes: audio.count)
+        if let event = engineTimeline.record(engine, capturedAt: capturedAt, audioSeconds: seconds),
+           let marker = EngineTimeline.markerText(for: event) {
+            Log.meeting.info("🎙️ \(marker)")
+            if settings.transcriptionProvenance { meetingNotes.appendMarker(marker, at: capturedAt) }
+        }
+        return text
+    }
+
+    /// Transcribe one segment and write it to the notes — the single path for both
+    /// channels. A failure goes to the retry queue instead of dropping the speech.
+    private func transcribeSegment(_ segment: SegmentPacker.Segment, showCaption: Bool) {
         beginPendingTranscription()
         Task {
             defer { self.endPendingTranscription() }
             do {
-                let text = try await transcribeWithFallback(capturedAudio, context: self.meetingNotes.promptContext)
+                let text = try await self.transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return }
-
-                // Discard known Whisper hallucinations
-                guard !self.whisperHallucinations.contains(trimmed.lowercased()) else {
-                    Log.meeting.debug("⏭ Filtered hallucination (\(trimmed.count) chars)")
-                    return
+                // Discard known Whisper hallucinations (it invents text on near-silence).
+                guard !trimmed.isEmpty, !self.whisperHallucinations.contains(trimmed.lowercased()) else { return }
+                Log.meeting.debug("📡 \(segment.speaker): segment transcribed (\(trimmed.count) chars)")
+                self.meetingNotes.append(segment: trimmed, speaker: segment.speaker, at: segment.capturedAt)
+                if showCaption, self.settings.overlayMode == .captions {
+                    await MainActor.run { [weak self] in self?.appState.meetingCaption = trimmed }
                 }
-
-                Log.meeting.debug("📡 Meeting segment transcribed (\(trimmed.count) chars)")
-                self.meetingNotes.append(segment: trimmed, speaker: speakerLabel, at: capturedAt)
-                if self.settings.overlayMode == .captions {
-                    await MainActor.run { [weak self] in
-                        self?.appState.meetingCaption = trimmed
-                    }
-                }
+            } catch let error as OfflineTranscriber.OfflineError where error.isNoSpeech {
+                // The engine ran fine and found no words (silence, music, another language) —
+                // nothing to retry and no gap to flag.
+                Log.meeting.info("🔇 \(segment.speaker): no speech recognised in a \(segment.audio.count / 32_000)s segment")
             } catch {
-                Log.meeting.error("❌ Meeting transcription error: \(error.localizedDescription)")
+                Log.meeting.error("❌ \(segment.speaker) transcription error: \(error.localizedDescription)")
                 await MainActor.run { [weak self] in
-                    self?.enqueueFailedSegment(audio: capturedAudio, speaker: speakerLabel, capturedAt: capturedAt)
+                    self?.enqueueFailedSegment(audio: segment.audio, speaker: segment.speaker, capturedAt: segment.capturedAt)
                 }
             }
         }

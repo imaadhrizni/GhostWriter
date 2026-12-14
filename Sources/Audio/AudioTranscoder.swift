@@ -18,6 +18,9 @@ enum AudioTranscoder {
     static let bytesPerSample = MemoryLayout<Int16>.size          // 2
     static let bytesPerSecond = 16_000 * MemoryLayout<Int16>.size // 32 000
 
+    /// Duration in seconds of 16 kHz, 16-bit, mono PCM of `byteCount` bytes.
+    static func seconds(ofPCMBytes byteCount: Int) -> Double { Double(byteCount) / Double(bytesPerSecond) }
+
     /// A compressed, Groq-accepted upload candidate written to a temp file.
     struct Encoded {
         let url: URL

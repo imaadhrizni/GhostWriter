@@ -81,6 +81,17 @@ final class APIUsageLog {
                      status: status, failure: failure, latencyMs: latencyMs))
     }
 
+    /// A call served on this Mac — Apple's speech or language model. Logged so the call log
+    /// shows the whole picture (what Groq did, and what it didn't), at no cost.
+    func recordOnDevice(kind: Kind, source: String, model modelID: String,
+                        audioSeconds: Double = 0, inputChars: Int = 0, outputChars: Int = 0,
+                        ok: Bool = true, failure: String? = nil, latencyMs: Int? = nil) {
+        append(Entry(date: Date(), kind: kind, source: source, model: modelID,
+                     inputTokens: inputChars / 4, outputTokens: outputChars / 4,
+                     audioSeconds: audioSeconds, costUSD: 0, ok: ok,
+                     status: nil, failure: failure, latencyMs: latencyMs))
+    }
+
     func clear() {
         queue.sync { model.removeAll(); persist() }
         NotificationCenter.default.post(name: Self.didLog, object: nil)

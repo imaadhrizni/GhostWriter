@@ -65,7 +65,7 @@ struct DictationPane: View {
                         defaultValue: AppSettings.Default.streamChunkSeconds
                     )
                 }
-                Text("Transcription language lives in AI & Models → Models, since it applies to meetings too.")
+                Text("Language, vocabulary, replacements and audio-import limits live in Transcription, since they apply to meetings too.")
                     .font(.caption).foregroundColor(.secondary)
             }
 
@@ -80,28 +80,6 @@ struct DictationPane: View {
                         defaultValue: AppSettings.Default.dictationSilenceThreshold,
                         help: "Audio quieter than this the whole time counts as silence. Lower = uploads quieter speech; higher = skips more aggressively.")
                 }
-            }
-
-            SettingsGroup("Audio Import") {
-                Stepper(value: $settings.audioImportMaxMB, in: 5...500, step: 5) {
-                    Text("Max import size: \(settings.audioImportMaxMB) MB")
-                }
-                Text("“Transcribe Audio File…” (menu bar) and dropping an audio file onto the Catalog transcribe it into a meeting note, filed under the file's own date. Files are normalized to a compact 16 kHz-mono upload (Opus, falling back to FLAC) and long recordings are automatically split on silence to fit Groq's request limit, so this cap only guards the initial decode — raise it for very long recordings. Formats: wav, mp3, m4a, ogg/opus, flac, webm.")
-                    .font(.caption).foregroundColor(.secondary)
-            }
-
-            SettingsGroup("Accuracy") {
-                Text("Custom vocabulary").font(.caption.bold())
-                MultilineField(text: $settings.vocabulary,
-                               placeholder: "Kubernetes, Grafana, PostgreSQL")
-                Text("Names, acronyms, jargon — comma or newline separated. Whisper biases toward these terms (e.g. Kubernetes, Grafana, PostgreSQL).")
-                    .font(.caption).foregroundColor(.secondary)
-                Divider()
-                Text("Replacements").font(.caption.bold())
-                MultilineField(text: $settings.replacements,
-                               placeholder: "cuber netties => Kubernetes")
-                Text("Applied after transcription, one rule per line: wrong => right (e.g. cuber netties => Kubernetes).")
-                    .font(.caption).foregroundColor(.secondary)
             }
 
             SettingsGroup("Recall") {
@@ -314,6 +292,20 @@ struct MeetingPane: View {
                 Toggle("Offer to start when a call is detected", isOn: $settings.meetingAutoDetect)
                 Text("When Zoom, Teams, Webex, Slack, a browser call (Google Meet), or another conferencing app starts using the microphone, GhostWriter asks whether to start Meeting Mode — and offers to stop when the call ends.")
                     .font(.caption).foregroundColor(.secondary)
+                HStack {
+                    Text("When a new call starts mid-recording")
+                    Spacer()
+                    Picker("", selection: $settings.meetingSplitMode) {
+                        ForEach(MeetingSplitMode.allCases) { Text($0.displayName).tag($0) }
+                    }
+                    .labelsHidden().frame(width: 190)
+                    .disabled(!settings.meetingAutoDetect)
+                    DefaultResetButton(isDefault: settings.meetingSplitMode == AppSettings.Default.meetingSplitMode) {
+                        settings.meetingSplitMode = AppSettings.Default.meetingSplitMode
+                    }
+                }
+                Text(settings.meetingSplitMode.help + " Detected from a change of meeting tab (Meet room, Meet → Teams), a call that ended and another that began, or a join right after the mic was released.")
+                    .font(.caption).foregroundColor(.secondary)
                 Toggle("Also detect web meetings by the browser tab", isOn: $settings.meetingTabDetection)
                     .disabled(!settings.meetingAutoDetect)
                 Text("Zoom's web client often doesn't open your microphone until you unmute or choose Join Audio, so the call can go unnoticed. With this on, an open Zoom, Google Meet, Teams or Webex meeting page in the frontmost Chrome, Edge, Brave, Arc, Vivaldi, Opera or Safari tab is offered right away. Only the tab's address is read, on your Mac, and never stored or logged; macOS asks once for permission to control your browser (System Settings → Privacy & Security → Automation). Firefox can't be read this way and still relies on the microphone.")
@@ -466,6 +458,9 @@ struct MeetingPane: View {
                             value: $settings.maxSegmentSeconds, range: 10...25, step: 1, unit: "s",
                             defaultValue: AppSettings.Default.maxSegmentSeconds
                         )
+                        Toggle("Combine short phrases into one request", isOn: $settings.packShortSegments)
+                        Text("A quarter of transcription requests are phrases under 5 seconds (\"yeah\", \"okay, so…\") carrying about 4% of the audio. With this on, a short phrase is held and sent together with the next one from the same speaker — about 18% fewer requests over a typical fortnight, which matters because Groq's free tier caps requests per day. The cost: a held phrase appears a median 13 seconds later (up to about 25). Only short phrases wait; normal ones are sent at once. Off = one request per phrase.")
+                            .font(.caption).foregroundColor(.secondary)
                     }
 
                     SettingsGroup("Failed-Segment Retry") {

@@ -75,8 +75,6 @@ final class ModelResolver {
     private var cache: Cache?
     private let url: URL
     private let ttl: TimeInterval = 12 * 3600
-    /// OpenAI-compatible API base URL (Groq by default; user-configurable).
-    private var baseURL: String { AppSettings.shared.apiBaseURL }
     private var refreshing = false
     private var warned = Set<String>()   // configured ids already toasted
 
@@ -250,9 +248,7 @@ final class ModelResolver {
         defer { queue.sync { refreshing = false } }
 
         guard !apiKey.isEmpty else { return }
-        var request = URLRequest(url: URL(string: "\(baseURL)/models")!)
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 15
+        let request = GroqRequest.make("models", key: apiKey, timeout: 15, method: "GET")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let decoded = try? JSONDecoder().decode(ModelList.self, from: data) else { return }

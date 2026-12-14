@@ -13,6 +13,9 @@ final class AppState {
     var meetingCaption: String = ""
     /// The most recent surfaced error, shown in the menu until dismissed.
     var lastError: String?
+    /// The engine that last transcribed anything, and when — drives the menu line and overlay badge.
+    var transcriptionEngine: TranscriptionEngine?
+    var transcriptionEngineAt: Date?
 }
 
 // MARK: - Recording State

@@ -193,6 +193,8 @@ struct DiagnosticsPane: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var log = DiagnosticsLog.shared
 
+    @State private var simulation = GroqWhisperRouter.simulation
+
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .none
@@ -202,6 +204,19 @@ struct DiagnosticsPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            SettingsGroup("Simulate Low Groq Allowance") {
+                Picker("Pretend Groq is nearly out of allowance", selection: $simulation) {
+                    ForEach(GroqWhisperRouter.Simulation.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .onChange(of: simulation) { _, new in GroqWhisperRouter.simulation = new }
+                Text("Test aid for the Groq capacity routing — nothing is sent to Groq differently. \"Chosen model\" makes the next meeting segment switch to another Whisper model; \"All Groq models\" sends it on-device; both also make Auto segment length go Long. Not saved: it resets when GhostWriter quits.")
+                    .font(.caption).foregroundColor(.secondary)
+                if simulation != .off {
+                    Label("Simulation is on — real Groq limits are being ignored.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundColor(.orange)
+                }
+            }
+
             SettingsGroup("Notifications") {
                 Toggle("Notify me when something fails", isOn: $settings.errorNotifications)
                 Text("Transcription, polishing, summary, and follow-up failures post a notification and appear below. The most recent error is also shown at the top of the menu bar menu until dismissed.")
@@ -236,7 +251,7 @@ struct DiagnosticsPane: View {
             }
 
             SettingsGroup("Reliability") {
-                Text("When a Groq request fails, GhostWriter automatically retries meeting segments and — if offline fallback is on (AI & Models → On-Device & Fallback) — transcribes on-device so you don't lose audio. Every failed call is recorded above with its HTTP status and the server's reason. The same log is also in Console.app under the app's subsystem.")
+                Text("When a Groq request fails, GhostWriter automatically retries meeting segments and — if offline fallback is on (Transcription → Engines) — transcribes on-device so you don't lose audio. Every failed call is recorded above with its HTTP status and the server's reason. The same log is also in Console.app under the app's subsystem.")
                     .font(.caption).foregroundColor(.secondary)
             }
         }

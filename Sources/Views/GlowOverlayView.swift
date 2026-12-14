@@ -13,7 +13,8 @@ struct GlowOverlayView: View {
                     isSpeakerActive: state.isSpeakerActive,
                     isRecording: state.recordingState == .listening,
                     caption: state.meetingCaption,
-                    showCaptions: AppSettings.shared.overlayMode == .captions
+                    showCaptions: AppSettings.shared.overlayMode == .captions,
+                    engineBadge: state.transcriptionEngine.flatMap { $0.isOnDevice ? "On-device transcription" : nil }
                 )
                 .frame(width: 380, height: 120)
             } else {
@@ -46,12 +47,23 @@ private struct MeetingOverlayView: View {
     let isRecording: Bool
     let caption: String
     let showCaptions: Bool
+    /// "On-device transcription" while Groq isn't doing the transcribing; nil otherwise.
+    var engineBadge: String? = nil
 
     @State private var captionOpacity: Double = 0
 
     var body: some View {
         VStack(spacing: 8) {
             MeetingPillView(isSpeakerActive: isSpeakerActive, isRecording: isRecording)
+
+            if let engineBadge {
+                Text(engineBadge)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.orange.opacity(0.55)))
+                    .help("Groq isn't transcribing right now — its quota is low, it's unavailable, or Local-only mode is on")
+            }
 
             if showCaptions && !caption.isEmpty {
                 Text(caption)

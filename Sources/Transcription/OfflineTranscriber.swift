@@ -4,13 +4,18 @@ import AVFoundation
 
 // MARK: - Offline Transcriber
 //
-// Fallback when Groq is unreachable: Apple's on-device speech recognition.
-// Lower accuracy than Whisper, but dictation keeps working with no network.
+// Fallback when Groq is unreachable or its quota is spent: Apple's on-device speech
+// recognition. Lower accuracy than Whisper, but transcription keeps working with no
+// network and no limits. On macOS 26+ it uses `SpeechAnalyzerEngine` (45 locales, built
+// for meetings, ~60× realtime); older systems — or a language it lacks — use the older
+// `SFSpeechRecognizer` path below.
 
 final class OfflineTranscriber {
 
     enum OfflineError: LocalizedError {
         case unavailable, notAuthorized, noResult
+        /// "Nothing was said" — a real answer, not an engine failure, so no other tier is tried.
+        var isNoSpeech: Bool { if case .noResult = self { return true }; return false }
         var errorDescription: String? {
             switch self {
             case .unavailable:   return "On-device speech recognition is not available."
@@ -20,15 +25,53 @@ final class OfflineTranscriber {
         }
     }
 
-    /// Transcribe 16kHz/16-bit/mono PCM data on-device, honoring the
-    /// configured transcription language (falling back to en-US when the
-    /// language has no on-device recognizer). `context` (recent transcript)
-    /// biases recognition toward names/jargon, mirroring the Whisper prompt on
-    /// the online path.
-    func transcribe(audioData: Data, context: String = "") async throws -> String {
-        let language = AppSettings.shared.transcriptionLanguage
-            .trimmingCharacters(in: .whitespaces)
-        let preferred = SFSpeechRecognizer(locale: Locale(identifier: language))
+    /// On-device Whisper for one segment. Throws when it's off, not downloaded, still
+    /// loading, stepping aside, or failed — the caller moves to the next tier.
+    func transcribeWhisperKit(audioData: Data, context: String = "") async throws -> (text: String, model: String) {
+        let settings = AppSettings.shared
+        let variant = settings.whisperKitModel
+        guard settings.whisperKitEnabled, await WhisperKitEngine.shared.isUsable(variant: variant) else {
+            throw WhisperKitEngine.EngineError.notDownloaded
+        }
+        // Glossary only: words scraped from the recent transcript derail Whisper's prompt (see WhisperKitText.prompt).
+        let glossary = Self.contextualStrings(vocabulary: settings.vocabulary, context: "")
+        let text = try await WhisperKitEngine.shared.transcribe(
+            pcm: audioData, variant: variant, language: settings.transcriptionLanguage.trimmingCharacters(in: .whitespaces),
+            glossary: glossary, idleUnloadMinutes: settings.whisperKitUnloadMinutes,
+            translate: settings.translateToEnglish, filterUncertain: settings.whisperKitFilterUncertain)
+        guard !text.isEmpty else { throw OfflineError.noResult }
+        return (settings.applyReplacements(to: text), variant)
+    }
+
+    /// Apple's recognizer for one segment (SpeechAnalyzer on macOS 26+, else `SFSpeechRecognizer`).
+    func transcribeApple(audioData: Data, context: String = "") async throws -> String {
+        try await transcribeWithApple(audioData: audioData, context: context,
+                                      language: AppSettings.shared.transcriptionLanguage.trimmingCharacters(in: .whitespaces))
+    }
+
+    private func transcribeWithApple(audioData: Data, context: String, language: String) async throws -> String {
+
+        // Preferred: the newer engine. Success with no speech means "nothing said", not
+        // "engine failed", so it doesn't fall through to the old one.
+        if SpeechAnalyzerEngine.isSupported, let locale = await SpeechAnalyzerEngine.locale(for: language) {
+            do {
+                let hints = Self.contextualStrings(vocabulary: AppSettings.shared.vocabulary, context: context)
+                let started = Date()
+                let raw = try await SpeechAnalyzerEngine.transcribe(pcm: audioData, locale: locale, hints: hints)
+                let text = SpeechAnalyzerEngine.stripFillers(raw)
+                guard !text.isEmpty else { throw OfflineError.noResult }
+                APIUsageLog.shared.recordOnDevice(
+                    kind: .transcription, source: "On-device transcription", model: "apple-speechanalyzer",
+                    audioSeconds: AudioTranscoder.seconds(ofPCMBytes: audioData.count),
+                    latencyMs: Int(Date().timeIntervalSince(started) * 1000))
+                return AppSettings.shared.applyReplacements(to: text)
+            } catch let error as OfflineError {
+                throw error
+            } catch {
+                Log.api.warning("⚠️ SpeechAnalyzer failed (\(error.localizedDescription)) — trying the older on-device recognizer")
+            }
+        }
+        let preferred = SFSpeechRecognizer(locale: Locale(identifier: language.isEmpty ? Locale.current.identifier : language))
         let recognizer: SFSpeechRecognizer
         if let preferred, preferred.isAvailable, preferred.supportsOnDeviceRecognition {
             recognizer = preferred
@@ -65,6 +108,9 @@ final class OfflineTranscriber {
                     if text.isEmpty {
                         continuation.resume(throwing: OfflineError.noResult)
                     } else {
+                        APIUsageLog.shared.recordOnDevice(
+                            kind: .transcription, source: "On-device transcription", model: "apple-speech",
+                            audioSeconds: AudioTranscoder.seconds(ofPCMBytes: audioData.count))
                         continuation.resume(returning: AppSettings.shared.applyReplacements(to: text))
                     }
                 } else if let error {
@@ -72,6 +118,21 @@ final class OfflineTranscriber {
                     continuation.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    /// Download the on-device language model for the configured language ahead of time,
+    /// so the fallback also works with no network. Quiet and best-effort.
+    static func prepare() async {
+        let settings = AppSettings.shared
+        if settings.whisperKitEnabled { await WhisperKitEngine.shared.warmUp(variant: settings.whisperKitModel) }
+        let language = AppSettings.shared.transcriptionLanguage.trimmingCharacters(in: .whitespaces)
+        guard SpeechAnalyzerEngine.isSupported, let locale = await SpeechAnalyzerEngine.locale(for: language) else { return }
+        do {
+            try await SpeechAnalyzerEngine.prepare(locale: locale)
+            Log.api.info("🎙️ On-device transcription ready (\(locale.identifier(.bcp47)))")
+        } catch {
+            Log.api.warning("⚠️ Couldn't prepare on-device transcription (\(error.localizedDescription))")
         }
     }
 

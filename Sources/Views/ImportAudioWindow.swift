@@ -116,6 +116,7 @@ struct ImportAudioView: View {
                 fileList
                 if queueItems.count >= 2 || service.combineIntoOneNote { combineRow }
                 assignRow
+                engineRow
             }
 
             Spacer(minLength: 0)
@@ -377,9 +378,9 @@ struct ImportAudioView: View {
         Button { copyTranscript(note) } label: { Label("Copy Transcript", systemImage: "doc.on.doc") }
         if let audio = catalog.audioURL(of: note) {
             Divider()
-            Button {
-                Task { _ = await service.regenerate(fromAudio: audio, like: note); refreshHistory() }
-            } label: { Label("Regenerate from Audio", systemImage: "arrow.clockwise") }
+            RetranscribeMenu(title: "Regenerate from Audio", systemImage: "arrow.clockwise") { engine in
+                Task { _ = await service.regenerate(fromAudio: audio, like: note, engine: engine); refreshHistory() }
+            }
             .disabled(service.isRunning)
         }
         Divider()
@@ -397,6 +398,17 @@ struct ImportAudioView: View {
         case .working: ProgressView().controlSize(.small)
         case .done:    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         case .failed:  Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        }
+    }
+
+    // MARK: Engine
+
+    /// Which engine transcribes this batch — Automatic follows Settings ▸ engine order.
+    private var engineRow: some View {
+        HStack(spacing: 8) {
+            EngineChoicePicker(choice: $service.engineChoice)
+                .disabled(service.isRunning)
+            Spacer()
         }
     }
 

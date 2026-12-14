@@ -45,7 +45,7 @@ enum KnowledgeBase {
             for project in store.projects(forOrg: org.id) where !project.archived {
                 if let projectID, project.id != projectID { continue }
                 var pl = "  • \(project.name) — \(project.stage.label)"
-                if let v = project.valueCents { pl += ", \(money(v, project.currency))" }
+                if let v = project.valueCents { pl += ", \(catalogMoney(v, project.currency))" }
                 out += pl + "\n"
                 for poc in project.pocs {
                     out += "      POC \"\(poc.name)\" — \(poc.phase.label)"
@@ -91,12 +91,4 @@ enum KnowledgeBase {
     /// "yyyy-MM-dd" for POC deadlines in the snapshot.
     private static let dayFormatter = DateDisplay.posixFormatter("yyyy-MM-dd")
 
-    /// Format cents in a currency for the snapshot (e.g. 12_000_00 → "$120,000").
-    private static func money(_ cents: Int, _ currency: String) -> String {
-        let f = NumberFormatter()
-        f.numberStyle = .currency
-        f.currencyCode = currency
-        f.maximumFractionDigits = 0
-        return f.string(from: NSNumber(value: Double(cents) / 100)) ?? "\(cents / 100)"
-    }
 }

@@ -66,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var micSegmentPacker = SegmentPacker()
     /// Which engine transcribed each segment of the running meeting — the note's provenance.
     let engineTimeline = EngineTimelineRecorder()
+    /// Positions/speakers/engines of the running meeting's segments — written beside the recording.
+    let recordingSidecar = RecordingSidecarRecorder()
     var systemSegmentPacker = SegmentPacker()
     let micCapture = AudioCapture()
 
@@ -1189,6 +1191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meetingTranscriptionPaused.toggle()
         let paused = meetingTranscriptionPaused
         pauseLock.unlock()
+        recordingSidecar.setPaused(paused)
 
         // Drop any half-captured speech so nothing straddles the pause boundary.
         meetingQueue.async { [weak self] in

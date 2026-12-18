@@ -137,6 +137,7 @@ extension AppDelegate {
         meetingDetector.suppressed = true
         meetingNotes.beginSession()
         engineTimeline.reset()
+        recordingSidecar.begin(at: meetingStartTime ?? Date())
 
         // Retain the raw audio (opt-out) so a failed transcription can be
         // regenerated from the recording. Keyed to this meeting's note file.
@@ -250,6 +251,7 @@ extension AppDelegate {
             self?.pauseMenuItem?.title = "Pause Meeting"
         }
 
+        let stoppedAt = Date()
         if let start = meetingStartTime {
             meetingStartTime = nil
             UsageStats.shared.recordMeeting(seconds: Date().timeIntervalSince(start))
@@ -275,10 +277,13 @@ extension AppDelegate {
                 }
                 // Finish the recording and record its path on the note before the
                 // refinement pass writes the rest of the front-matter.
-                if let retainer, let audioURL = await retainer.finish(),
-                   let noteURL = self.meetingNotes.lastCompletedFilePath {
-                    // Path relative to the notes folder (includes the dated subfolders).
-                    MeetingNotesWriter.setAudioPath(self.settings.relativePath(of: audioURL), to: noteURL)
+                if let retainer, let audioURL = await retainer.finish() {
+                    // Where each segment sits in the audio, who spoke it, which engine — see RecordingSidecar.
+                    try? self.recordingSidecar.build(audio: audioURL.lastPathComponent, endedAt: stoppedAt).write(for: audioURL)
+                    if let noteURL = self.meetingNotes.lastCompletedFilePath {
+                        // Path relative to the notes folder (includes the dated subfolders).
+                        MeetingNotesWriter.setAudioPath(self.settings.relativePath(of: audioURL), to: noteURL)
+                    }
                 }
                 self.finalizeMeetingNotes(startedAt: start, agenda: agendaForNotes,
                                           catalogTarget: catalogTargetForNotes)

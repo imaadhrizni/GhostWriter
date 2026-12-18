@@ -152,7 +152,7 @@ extension AppDelegate {
             guard let self else { return }
             for var segment in pending {
                 do {
-                    let text = try await self.transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt)
+                    let text = try await self.transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt, speaker: segment.speaker)
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty, !self.whisperHallucinations.contains(trimmed.lowercased()) {
                         self.meetingNotes.append(segment: trimmed, speaker: segment.speaker, at: segment.capturedAt)
@@ -203,7 +203,7 @@ extension AppDelegate {
 
         for segment in pending {
             do {
-                let text = try await transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt)
+                let text = try await transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt, speaker: segment.speaker)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, !whisperHallucinations.contains(trimmed.lowercased()) {
                     meetingNotes.append(segment: trimmed, speaker: segment.speaker, at: segment.capturedAt)
@@ -256,9 +256,10 @@ extension AppDelegate {
     /// Transcribe a meeting segment and record which engine did it. A change of engine
     /// (Groq → on-device because its quota ran low, and back) leaves a marker in the note
     /// at that point, stamped with when the speech was captured.
-    func transcribeMeetingSegment(_ audio: Data, capturedAt: Date) async throws -> String {
+    func transcribeMeetingSegment(_ audio: Data, capturedAt: Date, speaker: String) async throws -> String {
         let (text, engine) = try await transcribeTracked(audio, context: meetingNotes.promptContext, engine: engineTimeline.preferred)
         let seconds = AudioTranscoder.seconds(ofPCMBytes: audio.count)
+        recordingSidecar.record(speaker: speaker, capturedAt: capturedAt, seconds: seconds, engine: engine.label)
         if let event = engineTimeline.record(engine, capturedAt: capturedAt, audioSeconds: seconds),
            let marker = EngineTimeline.markerText(for: event) {
             Log.meeting.info("🎙️ \(marker)")
@@ -274,7 +275,7 @@ extension AppDelegate {
         Task {
             defer { self.endPendingTranscription() }
             do {
-                let text = try await self.transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt)
+                let text = try await self.transcribeMeetingSegment(segment.audio, capturedAt: segment.capturedAt, speaker: segment.speaker)
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Discard known Whisper hallucinations (it invents text on near-silence).
                 guard !trimmed.isEmpty, !self.whisperHallucinations.contains(trimmed.lowercased()) else { return }

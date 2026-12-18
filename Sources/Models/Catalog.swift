@@ -910,6 +910,7 @@ final class CatalogStore: ObservableObject {
     /// (when known) — the safe-delete used by the Recordings hub and note editor.
     func trashRecording(at url: URL, unlinkFrom note: CatalogNote?) {
         try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        try? FileManager.default.trashItem(at: RecordingSidecar.url(for: url), resultingItemURL: nil)   // its sidecar, if any
         if let note { MeetingNotesWriter.setAudioPath("", to: self.url(of: note)) }
     }
 

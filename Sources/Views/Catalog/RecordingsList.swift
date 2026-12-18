@@ -46,6 +46,7 @@ struct RecordingsList: View {
     @State private var selection: Set<URL> = []
     @State private var confirmTrash = false
     @State private var confirmRetranscribe = false
+    @State private var workbench: Rec?
 
     struct Rec: Identifiable {
         let url: URL
@@ -136,6 +137,8 @@ struct RecordingsList: View {
             }
         }
         .onAppear(perform: reload)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
+        .sheet(item: $workbench) { RecordingWorkbench(rec: $0, store: store) }
         .confirmationDialog("Move \(selection.count) recording\(selection.count == 1 ? "" : "s") to the Trash?",
                             isPresented: $confirmTrash, titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive) { trash(selected) }
@@ -239,8 +242,9 @@ struct RecordingsList: View {
             if busyIDs.contains(rec.url) {
                 ProgressView().controlSize(.small)
             } else {
-                Button { NSWorkspace.shared.open(rec.url) } label: { Image(systemName: "play.circle") }
-                    .buttonStyle(.borderless).help("Play").accessibilityLabel("Play \(rec.title)")
+                Button { workbench = rec } label: { Image(systemName: "play.circle") }
+                    .buttonStyle(.borderless).help("Play — waveform, select a stretch and transcribe it")
+                    .accessibilityLabel("Play \(rec.title)")
                 if let note = rec.note {
                     Button { NotesViewerWindowController.present(fileURL: store.url(of: note)) } label: {
                         Image(systemName: "doc.text")
@@ -256,7 +260,10 @@ struct RecordingsList: View {
     /// Acts on the whole selection when the right-clicked row is part of it, else on that row.
     @ViewBuilder private func contextMenu(for rec: Rec) -> some View {
         let targets = selection.contains(rec.url) ? selected : [rec]
-        Button { targets.forEach { NSWorkspace.shared.open($0.url) } } label: { Label("Play", systemImage: "play.circle") }
+        if targets.count == 1 {
+            Button { workbench = rec } label: { Label("Play", systemImage: "play.circle") }
+        }
+        Button { targets.forEach { NSWorkspace.shared.open($0.url) } } label: { Label("Open in Default Player", systemImage: "arrow.up.forward.app") }
         Button { NSWorkspace.shared.activateFileViewerSelecting(targets.map(\.url)) } label: {
             Label("Reveal in Finder", systemImage: "folder")
         }

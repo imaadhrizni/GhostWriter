@@ -34,6 +34,7 @@ struct ImportAudioView: View {
     @State private var history: [CatalogNote] = []
     @State private var historyQuery = ""
     @State private var pendingTrash: CatalogNote?
+    @State private var player: RecordingsList.Rec?
     @State private var trashError: String?
     @State private var showClearAll = false
     /// Import-origin notes recoverable via Rebuild (computed when History is
@@ -77,6 +78,7 @@ struct ImportAudioView: View {
         // so newly-transcribed notes drop into history. Explicit actions
         // (clear / regenerate) refresh directly.
         .onChange(of: service.isRunning) { _, running in if !running { refreshHistory() } }
+        .sheet(item: $player) { RecordingWorkbench(rec: $0, store: catalog) }
         .confirmationDialog(
             "Move this transcription to Trash?",
             isPresented: Binding(get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } }),
@@ -378,6 +380,10 @@ struct ImportAudioView: View {
         Button { copyTranscript(note) } label: { Label("Copy Transcript", systemImage: "doc.on.doc") }
         if let audio = catalog.audioURL(of: note) {
             Divider()
+            Button {
+                let size = (try? audio.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                player = RecordingsList.Rec(url: audio, date: note.date ?? Date(), size: Int64(size), note: note, account: nil)
+            } label: { Label("Play Recording", systemImage: "play.circle") }
             RetranscribeMenu(title: "Regenerate from Audio", systemImage: "arrow.clockwise") { engine in
                 Task { _ = await service.regenerate(fromAudio: audio, like: note, engine: engine); refreshHistory() }
             }

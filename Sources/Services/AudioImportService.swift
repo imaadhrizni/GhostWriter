@@ -576,16 +576,36 @@ final class AudioImportService: ObservableObject {
     /// straight to done.
     private func transcribe(_ url: URL, mime: String, seconds: Double,
                             onProgress: @escaping (Double, String) -> Void = { _, _ in }) async throws -> String {
-        // Same engine flow as live transcription (`TranscriptionFlow`): the user's order, or the
-        // engine picked for this batch; Groq model switching and the early move on-device.
-        // Groq keeps its chunked, compressed upload; the on-device engines take the decoded PCM.
         // Containers Core Audio can't read (ogg/opus/webm) can't be decoded, so only Groq takes them.
         let pcm = try? AudioFileImporter.decodePCM16k(from: url)
+        return try await runFlow(preferred: engineChoice, seconds: seconds, pcm: pcm,
+                                 upload: (url, mime), onProgress: onProgress).text
+    }
+
+    /// Transcribe a clip of already-decoded 16 kHz PCM with the same engine flow and redaction as an
+    /// import — what the Recording workbench's "Transcribe selection" runs. Writes nothing; returns
+    /// the text and the label of the engine that produced it.
+    func transcribeClip(pcm16k: Data, engine: EngineTier?) async throws -> (text: String, engine: String) {
+        let result = try await runFlow(preferred: engine, seconds: AudioTranscoder.seconds(ofPCMBytes: pcm16k.count),
+                                       pcm: pcm16k, upload: nil, onProgress: { _, _ in })
+        return (result.text, result.engine.label)
+    }
+
+    /// Same engine flow as live transcription (`TranscriptionFlow`): the user's order, or the engine
+    /// `preferred` for this job; Groq model switching and the early move on-device. Groq keeps its
+    /// chunked, compressed upload of the decoded `pcm` (or the original file when it couldn't be
+    /// decoded); the on-device engines take `pcm` only.
+    /// `onProgress` receives (fraction 0…1 of the transcription step, a label) — it advances per
+    /// chunk when a long file is split.
+    private func runFlow(preferred: EngineTier?, seconds: Double, pcm: Data?, upload: (url: URL, mime: String)?,
+                         onProgress: @escaping (Double, String) -> Void) async throws
+        -> (text: String, engine: TranscriptionEngine) {
         do {
-            let result = try await TranscriptionFlow.run(preferred: engineChoice, seconds: seconds, engines: .init(
+            let result = try await TranscriptionFlow.run(preferred: preferred, seconds: seconds, engines: .init(
                 groq: { [self] model in
                     if let pcm { return try await cloudTranscribe(pcm16k: pcm, onProgress: onProgress) }
-                    return try await groq.transcribe(fileURL: url, mimeType: mime, audioSeconds: seconds, model: model)
+                    guard let upload else { throw AudioFileImporter.ImportError.decodeFailed }
+                    return try await groq.transcribe(fileURL: upload.url, mimeType: upload.mime, audioSeconds: seconds, model: model)
                 },
                 whisperKit: { [self] in
                     guard let pcm else { throw AudioFileImporter.ImportError.decodeFailed }
@@ -597,7 +617,7 @@ final class AudioImportService: ObservableObject {
                     onProgress(0, "Transcribing with Apple's recognizer…")
                     return try await offline.transcribeApple(audioData: pcm)
                 }))
-            return Redactor.redact(result.text)
+            return (Redactor.redact(result.text), result.engine)
         } catch let failure as TranscriptionFlow.Failure {
             guard let first = failure.errors.first else { throw AudioFileImporter.ImportError.decodeFailed }
             if failure.errors.count == 1 { throw first }

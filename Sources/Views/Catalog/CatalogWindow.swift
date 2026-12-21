@@ -132,6 +132,7 @@ struct CatalogView: View {
     @State private var section: CatalogSection = .dashboard
     @State private var selID: String?
     @State private var status = ""
+    @State private var lastAutoSync = Date.distantPast
     @State private var showQuickAdd = false
     @State private var showPurge = false
     @State private var showImportChoice = false
@@ -272,6 +273,8 @@ struct CatalogView: View {
         .sheet(isPresented: $showPalette) {
             CatalogCommandPalette(store: store, onChoose: handle)
         }
+        .onAppear(perform: autoSync)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in autoSync() }
         .onChange(of: section) { _, _ in selID = nil; mapSection = nil; mapID = nil }
         .onReceive(NotificationCenter.default.publisher(for: .selectCatalogNote)) { note in
             guard let id = note.object as? String, store.note(id: id) != nil else { return }
@@ -590,6 +593,14 @@ struct CatalogView: View {
         }
         .buttonStyle(.plain)
         .help("Remove filter")
+    }
+
+    /// Picks up notes added or removed on disk without a manual "Import / reload" — when the
+    /// Catalog opens and whenever the app is brought back to the front (throttled).
+    private func autoSync() {
+        guard Date().timeIntervalSince(lastAutoSync) > 10 else { return }
+        lastAutoSync = Date()
+        if store.indexNotesFolder() > 0 || store.missingNotes.count > 0 { store.refresh() }
     }
 
     private var importFooter: some View {

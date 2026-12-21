@@ -526,6 +526,7 @@ struct NoteLinkEditor: View {
     @State private var titleStatus = ""
     @State private var meetingTypeID = ""
     @State private var audioRelPath = ""
+    @State private var player: RecordingsList.Rec?
     @State private var audioBusy = false
     @State private var audioStatus = ""
 
@@ -763,7 +764,11 @@ struct NoteLinkEditor: View {
                     let linked = !audioRelPath.isEmpty && FileManager.default.fileExists(atPath: audioURL.path)
                     if linked {
                         Text(audioRelPath).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        Button { NSWorkspace.shared.open(audioURL) } label: {
+                        Button {
+                            let size = (try? audioURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                            player = RecordingsList.Rec(url: audioURL, date: note.date ?? Date(), size: Int64(size),
+                                                        note: note, account: nil)
+                        } label: {
                             Label("Play recording", systemImage: "play.circle")
                         }
                         Button { NSWorkspace.shared.activateFileViewerSelecting([audioURL]) } label: {
@@ -892,6 +897,7 @@ struct NoteLinkEditor: View {
         }
         .navigationTitle(current.title)
         .onAppear { titleDraft = current.title; loadMeetingType() }
+        .sheet(item: $player) { RecordingWorkbench(rec: $0, store: store) }
         .onDisappear(perform: commitTitle)
     }
 }

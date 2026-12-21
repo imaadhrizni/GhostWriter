@@ -74,7 +74,8 @@ enum AudioFileImporter {
     /// `Data` the offline transcriber and `AudioCapture.createWAV` expect.
     /// Throws for formats Core Audio can't open (e.g. ogg/opus) — the caller
     /// should treat that as "offline transcription unavailable for this file".
-    static func decodePCM16k(from url: URL) throws -> Data {
+    /// `range` (seconds) decodes just that stretch of the file instead of all of it.
+    static func decodePCM16k(from url: URL, range: ClosedRange<Double>? = nil) throws -> Data {
         let file = try AVAudioFile(forReading: url)
 
         guard let outFormat = AVAudioFormat(
@@ -86,8 +87,16 @@ enum AudioFileImporter {
             throw ImportError.decodeFailed
         }
 
-        // Read the whole file into a source buffer.
-        let frameCount = AVAudioFrameCount(file.length)
+        // Read the whole file — or just `range` of it — into a source buffer.
+        var frameCount = AVAudioFrameCount(file.length)
+        if let range {
+            let rate = file.processingFormat.sampleRate
+            let start = AVAudioFramePosition(max(0, range.lowerBound) * rate)
+            let end = min(file.length, AVAudioFramePosition(range.upperBound * rate))
+            guard end > start else { throw ImportError.decodeFailed }
+            file.framePosition = start
+            frameCount = AVAudioFrameCount(end - start)
+        }
         guard frameCount > 0,
               let inBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
             throw ImportError.decodeFailed
